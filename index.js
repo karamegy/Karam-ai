@@ -93,7 +93,7 @@ export default {
         const vidRes = await handleVideoEdit(
           frames,
           prompt || "Enhance video quality, lighting and cinematic colors naturally",
-          { strength: Number(postData.strength) || 0.48 },
+          { strength: Number(postData.strength) || 0.62 },
           env
         );
         return new Response(JSON.stringify(vidRes), {
@@ -113,7 +113,7 @@ export default {
         const editRes = await handleImageEdit(
           sourceB64,
           prompt || "Enhance lighting, clarity, and overall quality naturally",
-          { strength: Number(postData.strength) || 0.48 },
+          { strength: Number(postData.strength) || 0.62 },
           env
         );
         return new Response(JSON.stringify(editRes), {
@@ -486,30 +486,23 @@ async function tryHuggingFace(scenePrompt, tokens, keyOffset, errors) {
 }
 
 // 3. المحرك الثالث: AI Horde (توليد وتعديل صور مجاني 100% بدون مفتاح أو رصيد)
-async function tryAiHorde(scenePrompt, sourceB64, errors, opts = {}) {
+async function tryAiHorde(scenePrompt, sourceB64, errors) {
   const hordeHeaders = {
     "Content-Type": "application/json",
     apikey: "0000000000",
     "Client-Agent": "KaramAI:1.0:karamegy.github.io"
   };
 
-  const w = snapDimension64(opts.width, 512);
-  const h = snapDimension64(opts.height, 512);
-  const strength = Math.min(0.75, Math.max(0.35, Number(opts.strength) || 0.48));
-  const negativePrompt = sourceB64
-    ? "blurry, bad anatomy, different person, changed face, text, watermark, signature"
-    : "blurry, bad anatomy, text, watermark, signature";
-
   try {
     const payload = {
-      prompt: `${scenePrompt} ### ${negativePrompt}`,
+      prompt: `${scenePrompt} ### blurry, bad anatomy, text, watermark, signature`,
       params: {
-        width: w,
-        height: h,
+        width: 512,
+        height: 512,
         steps: 20,
         n: 1,
         sampler_name: "k_euler_a",
-        ...(sourceB64 ? { denoising_strength: strength } : {})
+        ...(sourceB64 ? { denoising_strength: 0.62 } : {})
       },
       nsfw: false,
       censor_nsfw: true,
@@ -522,40 +515,32 @@ async function tryAiHorde(scenePrompt, sourceB64, errors, opts = {}) {
       method: "POST",
       headers: hordeHeaders,
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000)
+      signal: AbortSignal.timeout(7000)
     });
 
     if (!submitRes.ok) {
-      const errTxt = await submitRes.text().catch(() => "");
-      errors.push(`AI Horde (${submitRes.status}): ${cleanErrorText(errTxt)}`);
+      errors.push(`AI Horde: HTTP ${submitRes.status}`);
       return null;
     }
 
     const submitJson = await submitRes.json();
     const jobId = submitJson?.id;
-    if (!jobId) {
-      errors.push("AI Horde: لم يتم إرجاع jobId");
-      return null;
-    }
+    if (!jobId) return null;
 
-    // 10 محاولات × 3 ثوانٍ = 30 ثانية (بإجمالي Subrequests قليل وآمن)
-    for (let attempt = 0; attempt < 10; attempt++) {
-      await sleep(3000);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await sleep(2000);
       const checkRes = await fetch(`https://aihorde.net/api/v2/generate/check/${jobId}`, {
         headers: { "Client-Agent": "KaramAI:1.0:karamegy.github.io" },
-        signal: AbortSignal.timeout(5000)
+        signal: AbortSignal.timeout(4000)
       });
       if (!checkRes.ok) continue;
 
       const checkJson = await checkRes.json();
-      if (checkJson?.faulted) {
-        errors.push("AI Horde: فشل تنفيذ الطلب (faulted)");
-        return null;
-      }
+      if (checkJson?.faulted) return null;
       if (checkJson?.done) {
         const statusRes = await fetch(`https://aihorde.net/api/v2/generate/status/${jobId}`, {
           headers: { "Client-Agent": "KaramAI:1.0:karamegy.github.io" },
-          signal: AbortSignal.timeout(7000)
+          signal: AbortSignal.timeout(6000)
         });
         if (statusRes.ok) {
           const statusJson = await statusRes.json();
@@ -563,7 +548,7 @@ async function tryAiHorde(scenePrompt, sourceB64, errors, opts = {}) {
           const imgVal = gen?.img;
           if (imgVal) {
             if (imgVal.startsWith("http")) {
-              const fileRes = await fetch(imgVal, { signal: AbortSignal.timeout(8000) });
+              const fileRes = await fetch(imgVal, { signal: AbortSignal.timeout(7000) });
               if (fileRes.ok) {
                 const buf = await fileRes.arrayBuffer();
                 if (buf && buf.byteLength > 500) {
@@ -586,7 +571,7 @@ async function tryAiHorde(scenePrompt, sourceB64, errors, opts = {}) {
         break;
       }
     }
-    errors.push("AI Horde: انتهت مهلة الانتظار (30s)");
+    errors.push("AI Horde: انتهت مهلة الانتظار");
   } catch (e) {
     errors.push(`AI Horde: ${cleanErrorText(e.message || e)}`);
   }
@@ -708,13 +693,12 @@ function cleanSearchKeywords(text) {
   );
 }
 
-// تعديل الصور المرفقة (بدون التحويل إلى generateImage العشوائي)
+// تعديل الصور المرفقة
 async function handleImageEdit(sourceB64, rawPrompt, opts, env) {
   const arabicText = extractArabicOverlay(rawPrompt);
   const stripped = String(rawPrompt || "").replace(/['"«»][^'"«»]*['"«»]/g, "").trim();
   const translated = await translateArabicPrompt(stripped || rawPrompt, env);
-  const editPrompt = `${translated}, high quality, natural lighting, keep the exact same person, face, gender, expression and clothes`;
-  const safeStrength = Math.min(0.6, Math.max(0.35, Number(opts?.strength) || 0.48));
+  const editPrompt = `${translated}, high quality, natural lighting, preserve main subject`;
   const errors = [];
 
   if (env && env.AI) {
@@ -723,53 +707,21 @@ async function handleImageEdit(sourceB64, rawPrompt, opts, env) {
       const img2img = await env.AI.run("@cf/runwayml/stable-diffusion-v1-5-img2img", {
         prompt: editPrompt,
         image: Array.from(imgBytes),
-        strength: safeStrength
+        strength: Math.min(0.85, Math.max(0.35, Number(opts.strength) || 0.62))
       });
-
-      let b64 = "";
-      let mime = "image/png";
-
-      if (img2img && typeof img2img === "object" && img2img.image) {
-        b64 = img2img.image;
-        mime = detectMimeFromBase64(b64);
-      } else if (img2img instanceof ReadableStream || img2img instanceof ArrayBuffer || ArrayBuffer.isView(img2img)) {
+      if (img2img instanceof ReadableStream || img2img instanceof ArrayBuffer || ArrayBuffer.isView(img2img)) {
         const buf = img2img instanceof ReadableStream ? await new Response(img2img).arrayBuffer() : img2img;
-        b64 = arrayBufferToBase64(buf);
-        mime = detectImageMime(buf);
-      }
-
-      if (b64 && b64.length > 200) {
+        const b64 = arrayBufferToBase64(buf);
+        const mime = detectImageMime(buf);
         const dataUrl = `data:${mime};base64,${b64}`;
-        return {
-          ok: true,
-          provider: "Cloudflare img2img",
-          arabicText,
-          overlayText: arabicText,
-          mimeType: mime,
-          imageBase64: b64,
-          imageUrl: dataUrl,
-          dataUrl
-        };
+        return { ok: true, provider: "Cloudflare img2img", arabicText, overlayText: arabicText, mimeType: mime, imageBase64: b64, imageUrl: dataUrl, dataUrl };
       }
-      errors.push("CF-Edit: استجابة فارغة من النموذج");
     } catch (e) {
-      const msg = e.message || String(e);
-      errors.push(
-        msg.includes("4006") || msg.toLowerCase().includes("quota")
-          ? "CF-Edit: انتهت الحصة اليومية لـ Cloudflare AI"
-          : `CF-Edit: ${cleanErrorText(msg)}`
-      );
+      errors.push(`CF-Edit: ${cleanErrorText(e.message || e)}`);
     }
-  } else {
-    errors.push("CF-Edit: env.AI غير مربوط في Worker");
   }
 
-  const hordeEdit = await tryAiHorde(editPrompt, sourceB64, errors, {
-    width: 512,
-    height: 512,
-    strength: safeStrength
-  });
-
+  const hordeEdit = await tryAiHorde(editPrompt, sourceB64, errors);
   if (hordeEdit && hordeEdit.b64) {
     const dataUrl = `data:${hordeEdit.mime};base64,${hordeEdit.b64}`;
     return {
@@ -784,11 +736,14 @@ async function handleImageEdit(sourceB64, rawPrompt, opts, env) {
     };
   }
 
+  const fallbackGen = await generateImage(translated, { skipTranslate: true, searchTopic: translated }, env);
+  if (fallbackGen.ok) {
+    return { ...fallbackGen, arabicText, overlayText: arabicText };
+  }
+
   return {
     ok: false,
-    error: {
-      message: `تعذر تعديل الصورة المرفقة حالياً | ${errors.join(" | ")}`
-    }
+    error: { message: fallbackGen.error?.message || `تعذر تعديل الصورة | ${errors.join(" | ")}` }
   };
 }
 
