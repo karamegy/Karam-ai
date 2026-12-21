@@ -124,7 +124,9 @@ export default {
 
       if (action === "video" || action === "generate_video" || action === "storyboard") {
         const forceStoryboard = action === "storyboard";
-        const videoResult = await generateAiVideo(prompt, title, env, { forceStoryboard });
+        const reqDuration = parseInt(postData.duration || postData.durationSec || (request.method === "GET" ? new URL(request.url).searchParams.get("duration") : ""), 10);
+        const durationSec = Number.isFinite(reqDuration) ? Math.min(8, Math.max(3, reqDuration)) : 7;
+        const videoResult = await generateAiVideo(prompt, title, env, { forceStoryboard, durationSec });
         return new Response(JSON.stringify(videoResult), {
           status: videoResult.ok ? 200 : 502,
           headers: corsHeaders
@@ -936,46 +938,73 @@ function findGradioVideoUrl(node, spaceBase) {
   return "";
 }
 
-async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
+async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors, durationSec = 7) {
   if (!tokens || tokens.length === 0) {
     errors.push("HF-Video: لا توجد مفاتيح Hugging Face");
     return null;
   }
 
+  const targetSec = Math.min(8, Math.max(3, parseInt(durationSec, 10) || 7));
   const videoPrompt = `${englishTopic}, cinematic smooth camera motion, realistic lighting, high quality, detailed`;
   const randomSeed = Math.floor(Math.random() * 2147483647);
+  const startedAt = Date.now();
+
+  const buildLtxData = (p, sec) => [
+    p,
+    "worst quality, inconsistent motion, blurry, jittery, distorted",
+    null,
+    "",
+    512,
+    704,
+    "text-to-video",
+    sec,
+    9,
+    randomSeed,
+    true,
+    1,
+    true
+  ];
 
   const spaces = [
     {
-      name: "LTX-Video-Distilled",
+      name: `LTX-Video-Distilled ${targetSec}s`,
       base: "https://lightricks-ltx-video-distilled.hf.space",
       endpoint: "text_to_video",
-      buildData: (p) => [
-        p,
-        "worst quality, inconsistent motion, blurry, jittery, distorted",
-        null,
-        "",
-        512,
-        704,
-        "text-to-video",
-        5,
-        9,
-        randomSeed,
-        true,
-        1,
-        true
-      ]
-    },
-    {
-      name: "Wan2.1-T2V",
-      base: "https://wan-ai-wan2-1.hf.space",
-      endpoint: "t2v_generation_async",
-      buildData: (p) => [p, "720*1280", -1]
+      sseTimeoutMs: 90000,
+      maxElapsedBeforeStartMs: 999999,
+      buildData: (p) => buildLtxData(p, targetSec)
     }
   ];
 
+  // بديل تلقائي سريع لـ 5 ثوانٍ إذا رفضت المساحة 7 ثوانٍ أو انتهت مهلة ZeroGPU للطلب الطويل
+  if (targetSec > 5) {
+    spaces.push({
+      name: "LTX-Video-Distilled 5s",
+      base: "https://lightricks-ltx-video-distilled.hf.space",
+      endpoint: "text_to_video",
+      sseTimeoutMs: 65000,
+      maxElapsedBeforeStartMs: 45000,
+      buildData: (p) => buildLtxData(p, 5)
+    });
+  }
+
+  spaces.push({
+    name: "Wan2.1-T2V",
+    base: "https://wan-ai-wan2-1.hf.space",
+    endpoint: "t2v_generation_async",
+    sseTimeoutMs: 65000,
+    maxElapsedBeforeStartMs: 50000,
+    buildData: (p) => [p, "720*1280", -1]
+  });
+
   for (const space of spaces) {
+    if (Date.now() - startedAt > space.maxElapsedBeforeStartMs) {
+      continue;
+    }
+
     for (let i = 0; i < Math.min(3, tokens.length); i++) {
+      if (Date.now() - startedAt > 95000) break;
+
       const token = tokens[i];
       try {
         const callRes = await fetch(`${space.base}/gradio_api/call/${space.endpoint}`, {
@@ -999,7 +1028,7 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
 
         const sseRes = await fetch(`${space.base}/gradio_api/call/${space.endpoint}/${eventId}`, {
           headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(75000)
+          signal: AbortSignal.timeout(space.sseTimeoutMs)
         });
 
         if (!sseRes.ok) {
@@ -1010,8 +1039,13 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
         const sseText = await sseRes.text();
         const lines = sseText.split("\n");
         let isComplete = false;
+        let isError = false;
 
         for (const line of lines) {
+          if (line.startsWith("event: error")) {
+            isError = true;
+            errors.push(`${space.name} #${i + 1}: Space error`);
+          }
           if (line.startsWith("event: complete")) isComplete = true;
           if (isComplete && line.startsWith("data:")) {
             let parsed = null;
@@ -1027,7 +1061,7 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
               });
               if (vidRes.ok) {
                 const buf = await vidRes.arrayBuffer();
-                if (buf && buf.byteLength > 4000 && buf.byteLength <= 15 * 1024 * 1024) {
+                if (buf && buf.byteLength > 4000 && buf.byteLength <= 20 * 1024 * 1024) {
                   const mime = (vidRes.headers.get("content-type") || "video/mp4").split(";")[0].trim();
                   const b64 = arrayBufferToBase64(buf);
                   return {
@@ -1040,6 +1074,11 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
               }
             }
           }
+        }
+
+        // إذا رفضت المساحة المدة الطويلة برسالة خطأ مباشرة ننتقل للمحاولة التالية (5 ثوانٍ) بدلاً من تكرار نفس المدة
+        if (isError && targetSec > 5 && space.name.includes(`${targetSec}s`)) {
+          break;
         }
       } catch (e) {
         errors.push(`${space.name} #${i + 1}: ${cleanErrorText(e.message || e)}`);
@@ -1057,7 +1096,12 @@ async function generateAiVideo(topic, customTitle, env, opts = {}) {
   if (!opts.forceStoryboard) {
     const hfTokens = getHfTokens(env);
     const videoErrors = [];
-    const realVid = await tryHuggingFaceZeroGpuVideo(englishTopic, hfTokens, videoErrors);
+    const realVid = await tryHuggingFaceZeroGpuVideo(
+      englishTopic,
+      hfTokens,
+      videoErrors,
+      opts.durationSec || 7
+    );
     if (realVid && realVid.b64) {
       return {
         ok: true,
