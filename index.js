@@ -22,6 +22,7 @@ export default {
       let title = "";
       let width = 768;
       let height = 768;
+      let debugMode = false;
       let postData = {};
 
       if (request.method === "GET") {
@@ -31,6 +32,7 @@ export default {
         title = (url.searchParams.get("title") || "").trim();
         width = parseInt(url.searchParams.get("width"), 10) || 768;
         height = parseInt(url.searchParams.get("height"), 10) || 768;
+        debugMode = url.searchParams.get("debug") === "1";
 
         if (!prompt) {
           return new Response(
@@ -50,6 +52,7 @@ export default {
         title = String(postData.title || "").trim();
         width = parseInt(postData.width, 10) || 768;
         height = parseInt(postData.height, 10) || 768;
+        debugMode = Boolean(postData.debug);
 
         if (rawAction) {
           action = rawAction;
@@ -131,9 +134,9 @@ export default {
 
       if (action === "video" || action === "generate_video" || action === "storyboard") {
         const forceStoryboard = action === "storyboard";
-        const videoResult = await generateAiVideo(prompt, title, env, { forceStoryboard });
+        const videoResult = await generateAiVideo(prompt, title, env, { forceStoryboard, debugMode });
         return new Response(JSON.stringify(videoResult), {
-          status: videoResult.ok ? 200 : 502,
+          status: debugMode || videoResult.ok ? 200 : 502,
           headers: corsHeaders
         });
       }
@@ -218,7 +221,7 @@ function snapDimension64(val, fallback) {
 }
 
 function cleanErrorText(raw) {
-  return String(raw || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+  return String(raw || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 140);
 }
 
 function sleep(ms) {
@@ -313,7 +316,6 @@ async function translateArabicPrompt(text, env) {
 
   return coreTopic;
 }
-
 
 const SAFE_NEGATIVE_PROMPT =
   "nsfw, nude, nudity, naked, sexual, explicit, erotica, porn, lingerie, bikini, revealing clothes, gore, violence, blood, worst quality, low quality, inconsistent motion, blurry, jittery, distorted, deformed, bad anatomy, mutated, glitch, artifacts";
@@ -922,7 +924,6 @@ async function generateStoryboardVideo(topic, customTitle, env) {
   };
 }
 
-
 function findGradioVideoUrl(node, spaceBase) {
   if (!node) return "";
   if (typeof node === "string") {
@@ -954,7 +955,7 @@ function findGradioVideoUrl(node, spaceBase) {
   return "";
 }
 
-async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
+async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors, debugMode = false) {
   if (!tokens || tokens.length === 0) {
     errors.push("HF-Video: لا توجد مفاتيح Hugging Face");
     return null;
@@ -964,6 +965,7 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
   const startedAt = Date.now();
   const videoPrompt = `${englishTopic}, safe for work, family friendly, modest clean scene, cinematic smooth camera motion, realistic lighting, high quality, detailed`;
   const randomSeed = Math.floor(Math.random() * 2147483647);
+  const startOffset = debugMode ? 0 : Math.floor(Math.random() * tokens.length);
 
   const spaces = [
     {
@@ -1003,10 +1005,11 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
       continue;
     }
 
-    for (let i = 0; i < Math.min(3, tokens.length); i++) {
+    for (let step = 0; step < tokens.length; step++) {
       if (Date.now() - startedAt >= MAX_TOTAL_MS) break;
 
-      const token = tokens[i];
+      const idx = (startOffset + step) % tokens.length;
+      const token = tokens[idx];
       try {
         const callTimeoutMs = Math.min(12000, Math.max(3000, MAX_TOTAL_MS - (Date.now() - startedAt)));
         const callRes = await fetch(`${space.base}/gradio_api/call/${space.endpoint}`, {
@@ -1020,13 +1023,17 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
         });
 
         if (!callRes.ok) {
-          errors.push(`${space.name} #${i + 1}: HTTP ${callRes.status}`);
+          const errBody = await callRes.text().catch(() => "");
+          errors.push(`${space.name} #${idx + 1}: HTTP ${callRes.status} ${cleanErrorText(errBody)}`.trim());
           continue;
         }
 
         const callJson = await callRes.json().catch(() => null);
         const eventId = callJson?.event_id;
-        if (!eventId) continue;
+        if (!eventId) {
+          errors.push(`${space.name} #${idx + 1}: missing event_id`);
+          continue;
+        }
 
         const remainingForSse = MAX_TOTAL_MS - (Date.now() - startedAt);
         if (remainingForSse < 5000) break;
@@ -1037,54 +1044,69 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
         });
 
         if (!sseRes.ok) {
-          errors.push(`${space.name} #${i + 1}: SSE HTTP ${sseRes.status}`);
+          errors.push(`${space.name} #${idx + 1}: SSE HTTP ${sseRes.status}`);
           continue;
         }
 
         const sseText = await sseRes.text();
         const lines = sseText.split("\n");
-        let isComplete = false;
-        let isError = false;
+        let currentEvent = "";
+        let reportedError = false;
 
         for (const line of lines) {
-          if (line.startsWith("event: error")) {
-            isError = true;
-            errors.push(`${space.name} #${i + 1}: Space error`);
-            break;
+          if (line.startsWith("event:")) {
+            currentEvent = line.slice(6).trim();
+            continue;
           }
-          if (line.startsWith("event: complete")) isComplete = true;
-          if (isComplete && line.startsWith("data:")) {
-            let parsed = null;
-            try {
-              parsed = JSON.parse(line.slice(5).trim());
-            } catch {}
+          if (line.startsWith("data:")) {
+            const rawData = line.slice(5).trim();
+            if (currentEvent === "error") {
+              errors.push(`${space.name} #${idx + 1}: ${cleanErrorText(rawData || "Space error")}`);
+              reportedError = true;
+              break;
+            }
+            if (currentEvent === "complete") {
+              let parsed = null;
+              try {
+                parsed = JSON.parse(rawData);
+              } catch {}
 
-            const fileUrl = findGradioVideoUrl(parsed, space.base);
-            if (fileUrl) {
-              const vidRes = await fetch(fileUrl, {
-                headers: { Authorization: `Bearer ${token}` },
-                signal: AbortSignal.timeout(20000)
-              });
-              if (vidRes.ok) {
-                const buf = await vidRes.arrayBuffer();
-                if (buf && buf.byteLength > 4000 && buf.byteLength <= 15 * 1024 * 1024) {
-                  const mime = (vidRes.headers.get("content-type") || "video/mp4").split(";")[0].trim();
-                  const b64 = arrayBufferToBase64(buf);
-                  return {
-                    b64,
-                    mime: mime.startsWith("video/") ? mime : "video/mp4",
-                    promptUsed: videoPrompt,
-                    provider: `HF ZeroGPU (${space.name} #${i + 1})`
-                  };
+              const fileUrl = findGradioVideoUrl(parsed, space.base);
+              if (fileUrl) {
+                const vidRes = await fetch(fileUrl, {
+                  headers: { Authorization: `Bearer ${token}` },
+                  signal: AbortSignal.timeout(20000)
+                });
+                if (vidRes.ok) {
+                  const buf = await vidRes.arrayBuffer();
+                  if (buf && buf.byteLength > 4000 && buf.byteLength <= 15 * 1024 * 1024) {
+                    const mime = (vidRes.headers.get("content-type") || "video/mp4").split(";")[0].trim();
+                    const b64 = debugMode ? "OK" : arrayBufferToBase64(buf);
+                    return {
+                      b64,
+                      bytes: buf.byteLength,
+                      mime: mime.startsWith("video/") ? mime : "video/mp4",
+                      promptUsed: videoPrompt,
+                      provider: `HF ZeroGPU (${space.name} #${idx + 1})`
+                    };
+                  } else {
+                    errors.push(`${space.name} #${idx + 1}: size ${buf?.byteLength || 0}`);
+                  }
+                } else {
+                  errors.push(`${space.name} #${idx + 1}: video HTTP ${vidRes.status}`);
                 }
+              } else {
+                errors.push(`${space.name} #${idx + 1}: no video url in complete`);
               }
             }
           }
         }
 
-        if (isError) continue;
+        if (currentEvent === "error" && !reportedError) {
+          errors.push(`${space.name} #${idx + 1}: Space error`);
+        }
       } catch (e) {
-        errors.push(`${space.name} #${i + 1}: ${cleanErrorText(e.message || e)}`);
+        errors.push(`${space.name} #${idx + 1}: ${cleanErrorText(e.message || e)}`);
       }
     }
   }
@@ -1106,7 +1128,19 @@ async function generateAiVideo(topic, customTitle, env, opts = {}) {
   if (!opts.forceStoryboard) {
     const hfTokens = getHfTokens(env);
     const videoErrors = [];
-    const realVid = await tryHuggingFaceZeroGpuVideo(englishTopic, hfTokens, videoErrors);
+    const realVid = await tryHuggingFaceZeroGpuVideo(englishTopic, hfTokens, videoErrors, Boolean(opts.debugMode));
+
+    if (opts.debugMode) {
+      return {
+        ok: Boolean(realVid),
+        debug: true,
+        hfTokensCount: hfTokens.length,
+        provider: realVid?.provider || null,
+        bytes: realVid?.bytes || 0,
+        videoErrors
+      };
+    }
+
     if (realVid && realVid.b64) {
       return {
         ok: true,
@@ -1119,6 +1153,9 @@ async function generateAiVideo(topic, customTitle, env, opts = {}) {
         videoUrl: `data:${realVid.mime};base64,${realVid.b64}`
       };
     }
+
+    const sb = await generateStoryboardVideo(topic, customTitle, env);
+    return { ...sb, videoErrors };
   }
 
   return await generateStoryboardVideo(topic, customTitle, env);
