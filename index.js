@@ -71,13 +71,6 @@ export default {
         );
       }
 
-      if (prompt && isUnsafeMediaPrompt(prompt)) {
-        return new Response(
-          JSON.stringify({ ok: false, error: { message: "عذراً، لا يمكن إنشاء محتوى غير لائق أو مخالف للسياسات." } }),
-          { status: 400, headers: corsHeaders }
-        );
-      }
-
       if (action === "youtube" || action === "yt") {
         return new Response(
           JSON.stringify({
@@ -314,22 +307,11 @@ async function translateArabicPrompt(text, env) {
   return coreTopic;
 }
 
-
-const SAFE_NEGATIVE_PROMPT =
-  "nsfw, nude, nudity, naked, sexual, explicit, erotica, porn, lingerie, bikini, revealing clothes, gore, violence, blood, worst quality, low quality, inconsistent motion, blurry, jittery, distorted, deformed, bad anatomy, mutated, glitch, artifacts";
-
-function isUnsafeMediaPrompt(text) {
-  const s = String(text || "").toLowerCase();
-  return /(?:\b(?:nsfw|porn|porno|xxx|nude|nudity|naked|hentai|erotic|erotica|sex|sexual|boobs|breasts|nipples|genitals|lingerie|bikini|stripper|fetish|gore|beheading)\b|(?:إباحي|اباحي|إباحية|اباحية|سكس|عاري|عارية|عاريه|تعري|تعرّي|مخل\s+بالآداب|مخلة\s+بالآداب|جنسي|جنسية|جنسيه|بورنو|شاذ))/i.test(
-    s
-  );
-}
-
 async function buildCleanPrompt(rawPrompt, env) {
   const arabicText = extractArabicOverlay(rawPrompt);
   const stripped = String(rawPrompt || "").replace(/['"«»][^'"«»]*['"«»]/g, "").trim();
   const translated = await translateArabicPrompt(stripped || rawPrompt, env);
-  const scenePrompt = `${translated}, photorealistic, high quality, detailed, safe for work, modest, clean visual scene, no text, no watermark`;
+  const scenePrompt = `${translated}, photorealistic, high quality, detailed, clean visual scene, no text, no watermark`;
   return { scenePrompt, arabicText, translatedTopic: translated };
 }
 
@@ -533,7 +515,7 @@ async function tryAiHorde(scenePrompt, sourceB64, errors) {
 
   try {
     const payload = {
-      prompt: `${scenePrompt} ### ${SAFE_NEGATIVE_PROMPT}, text, watermark, signature`,
+      prompt: `${scenePrompt} ### blurry, bad anatomy, text, watermark, signature`,
       params: {
         width: 512,
         height: 512,
@@ -960,7 +942,7 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
     return null;
   }
 
-  const videoPrompt = `${englishTopic}, safe for work, family friendly, modest clean scene, cinematic smooth camera motion, realistic lighting, high quality, detailed`;
+  const videoPrompt = `${englishTopic}, cinematic smooth camera motion, realistic lighting, high quality, detailed`;
   const randomSeed = Math.floor(Math.random() * 2147483647);
 
   const spaces = [
@@ -970,7 +952,7 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
       endpoint: "text_to_video",
       buildData: (p) => [
         p,
-        SAFE_NEGATIVE_PROMPT,
+        "worst quality, inconsistent motion, blurry, jittery, distorted",
         null,
         "",
         512,
@@ -1071,13 +1053,6 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
 async function generateAiVideo(topic, customTitle, env, opts = {}) {
   const displayTitle = customTitle || (/[\u0600-\u06FF]/.test(topic) ? topic : "فيديو بالذكاء الاصطناعي");
   const englishTopic = await translateArabicPrompt(topic, env);
-
-  if (isUnsafeMediaPrompt(topic) || isUnsafeMediaPrompt(englishTopic)) {
-    return {
-      ok: false,
-      error: { message: "عذراً، لا يمكن إنشاء محتوى غير لائق أو مخالف للسياسات." }
-    };
-  }
 
   if (!opts.forceStoryboard) {
     const hfTokens = getHfTokens(env);
