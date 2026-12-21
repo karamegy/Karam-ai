@@ -239,7 +239,7 @@ async function translateArabicPrompt(text, env) {
   const clean = String(text || "").trim();
   if (!clean || !/[\u0600-\u06FF]/.test(clean)) return clean;
 
-  let coreTopic =
+  const coreTopic =
     clean
       .replace(/^(?:يا\s*)?(?:صديقي|صاحبي|اخي|أخي|كرم|معلم|باشا)\s*[،,]?\s*/i, "")
       .replace(
@@ -248,18 +248,29 @@ async function translateArabicPrompt(text, env) {
       )
       .trim() || clean;
 
-  coreTopic = coreTopic
-    .replace(/(?:للشمس|الشمس|شمس)\s*(?:مضيئة|مضيئه|مشرقة|مشرقه)?/g, "bright golden sun shining in a clear natural sky")
-    .replace(/(?:للقمر|القمر|قمر)/g, "glowing full moon in the starry night sky")
-    .replace(/(?:بحر|البحر)/g, "crystal clear blue ocean waves on a sunny beach")
-    .replace(/(?:خيل|الخيل|حصان|الحصان)/g, "majestic Arabian horse running in desert")
-    .replace(/(?:أهرامات|اهرامات)\s*(?:الجيزة|الجيزه)?/g, "Great Pyramids of Giza Egypt at sunset")
-    .replace(/(?:ورشة\s*نجارة|ورشه\s*نجاره)/g, "carpentry woodworking workshop with wooden furniture")
-    .replace(/(?:مطحنة|طاحونة)\s*(?:حبوب|أعلاف|اعلاف)?/g, "grain and animal feed mill")
-    .replace(/(?:برسيم\s*حجازي)/g, "green alfalfa farm field");
-
   if (!/[\u0600-\u06FF]/.test(coreTopic)) return coreTopic;
 
+  // 1) Google Translate (أدق ترجمة للجمل العربية الكاملة والعامية المصرية دون تقطيع)
+  try {
+    const gtRes = await fetch(
+      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=ar&tl=en&dt=t&q=${encodeURIComponent(coreTopic)}`,
+      {
+        headers: { "User-Agent": "Mozilla/5.0" },
+        signal: AbortSignal.timeout(4000)
+      }
+    );
+    if (gtRes.ok) {
+      const gtJson = await gtRes.json();
+      if (Array.isArray(gtJson?.[0])) {
+        const joined = gtJson[0].map((seg) => (Array.isArray(seg) ? seg[0] || "" : "")).join("").trim();
+        if (joined.length > 1 && !/[\u0600-\u06FF]/.test(joined)) {
+          return joined;
+        }
+      }
+    }
+  } catch {}
+
+  // 2) Cloudflare Workers AI (m2m100) كبديل ثانٍ
   if (env && env.AI) {
     try {
       const tr = await env.AI.run("@cf/meta/m2m100-1.2b", {
@@ -267,20 +278,28 @@ async function translateArabicPrompt(text, env) {
         source_lang: "arabic",
         target_lang: "english"
       });
-      if (tr?.translated_text?.trim().length > 1) return tr.translated_text.trim();
+      const out = tr?.translated_text?.trim() || "";
+      if (out.length > 1 && !/[\u0600-\u06FF]/.test(out)) {
+        return out;
+      }
     } catch {}
   }
 
+  // 3) MyMemory كبديل ثالث
   try {
     const mmRes = await fetch(
       `https://api.mymemory.translated.net/get?q=${encodeURIComponent(coreTopic)}&langpair=ar|en`,
-      { signal: AbortSignal.timeout(3000) }
+      { signal: AbortSignal.timeout(4000) }
     );
     if (mmRes.ok) {
       const mmJson = await mmRes.json();
-      const translated = mmJson?.responseData?.translatedText;
-      if (translated && translated.trim().length > 1 && !/MYMEMORY WARNING/i.test(translated)) {
-        return translated.trim();
+      const translated = (mmJson?.responseData?.translatedText || "").trim();
+      if (
+        translated.length > 1 &&
+        !/MYMEMORY WARNING/i.test(translated) &&
+        !/[\u0600-\u06FF]/.test(translated)
+      ) {
+        return translated;
       }
     }
   } catch {}
@@ -924,13 +943,28 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
   }
 
   const videoPrompt = `${englishTopic}, cinematic smooth camera motion, realistic lighting, high quality, detailed`;
+  const randomSeed = Math.floor(Math.random() * 2147483647);
 
   const spaces = [
     {
       name: "LTX-Video-Distilled",
       base: "https://lightricks-ltx-video-distilled.hf.space",
       endpoint: "text_to_video",
-      buildData: (p) => [p, "worst quality, inconsistent motion, blurry, jittery, distorted", null, "", 512, 704, "text-to-video", 3, 9, 42, true, 1, true]
+      buildData: (p) => [
+        p,
+        "worst quality, inconsistent motion, blurry, jittery, distorted",
+        null,
+        "",
+        512,
+        704,
+        "text-to-video",
+        5,
+        9,
+        randomSeed,
+        true,
+        1,
+        true
+      ]
     },
     {
       name: "Wan2.1-T2V",
@@ -941,7 +975,7 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
   ];
 
   for (const space of spaces) {
-    for (let i = 0; i < Math.min(2, tokens.length); i++) {
+    for (let i = 0; i < Math.min(3, tokens.length); i++) {
       const token = tokens[i];
       try {
         const callRes = await fetch(`${space.base}/gradio_api/call/${space.endpoint}`, {
@@ -951,7 +985,7 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
             "Content-Type": "application/json"
           },
           body: JSON.stringify({ data: space.buildData(videoPrompt) }),
-          signal: AbortSignal.timeout(10000)
+          signal: AbortSignal.timeout(12000)
         });
 
         if (!callRes.ok) {
@@ -965,7 +999,7 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
 
         const sseRes = await fetch(`${space.base}/gradio_api/call/${space.endpoint}/${eventId}`, {
           headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(55000)
+          signal: AbortSignal.timeout(75000)
         });
 
         if (!sseRes.ok) {
@@ -989,16 +1023,17 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
             if (fileUrl) {
               const vidRes = await fetch(fileUrl, {
                 headers: { Authorization: `Bearer ${token}` },
-                signal: AbortSignal.timeout(15000)
+                signal: AbortSignal.timeout(20000)
               });
               if (vidRes.ok) {
                 const buf = await vidRes.arrayBuffer();
-                if (buf && buf.byteLength > 4000 && buf.byteLength <= 10 * 1024 * 1024) {
+                if (buf && buf.byteLength > 4000 && buf.byteLength <= 15 * 1024 * 1024) {
                   const mime = (vidRes.headers.get("content-type") || "video/mp4").split(";")[0].trim();
                   const b64 = arrayBufferToBase64(buf);
                   return {
                     b64,
                     mime: mime.startsWith("video/") ? mime : "video/mp4",
+                    promptUsed: videoPrompt,
                     provider: `HF ZeroGPU (${space.name} #${i + 1})`
                   };
                 }
@@ -1028,6 +1063,7 @@ async function generateAiVideo(topic, customTitle, env, opts = {}) {
         ok: true,
         type: "real_video",
         title: displayTitle,
+        promptUsed: realVid.promptUsed || englishTopic,
         provider: realVid.provider,
         mimeType: realVid.mime,
         videoBase64: realVid.b64,
