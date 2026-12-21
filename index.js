@@ -960,6 +960,8 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
     return null;
   }
 
+  const MAX_TOTAL_MS = 95000;
+  const startedAt = Date.now();
   const videoPrompt = `${englishTopic}, safe for work, family friendly, modest clean scene, cinematic smooth camera motion, realistic lighting, high quality, detailed`;
   const randomSeed = Math.floor(Math.random() * 2147483647);
 
@@ -968,6 +970,8 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
       name: "LTX-Video-Distilled",
       base: "https://lightricks-ltx-video-distilled.hf.space",
       endpoint: "text_to_video",
+      sseTimeoutMs: 75000,
+      maxElapsedBeforeStartMs: 999999,
       buildData: (p) => [
         p,
         SAFE_NEGATIVE_PROMPT,
@@ -988,14 +992,23 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
       name: "Wan2.1-T2V",
       base: "https://wan-ai-wan2-1.hf.space",
       endpoint: "t2v_generation_async",
+      sseTimeoutMs: 65000,
+      maxElapsedBeforeStartMs: 50000,
       buildData: (p) => [p, "720*1280", -1]
     }
   ];
 
   for (const space of spaces) {
+    if (Date.now() - startedAt > space.maxElapsedBeforeStartMs) {
+      continue;
+    }
+
     for (let i = 0; i < Math.min(3, tokens.length); i++) {
+      if (Date.now() - startedAt >= MAX_TOTAL_MS) break;
+
       const token = tokens[i];
       try {
+        const callTimeoutMs = Math.min(12000, Math.max(3000, MAX_TOTAL_MS - (Date.now() - startedAt)));
         const callRes = await fetch(`${space.base}/gradio_api/call/${space.endpoint}`, {
           method: "POST",
           headers: {
@@ -1003,7 +1016,7 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
             "Content-Type": "application/json"
           },
           body: JSON.stringify({ data: space.buildData(videoPrompt) }),
-          signal: AbortSignal.timeout(12000)
+          signal: AbortSignal.timeout(callTimeoutMs)
         });
 
         if (!callRes.ok) {
@@ -1015,9 +1028,12 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
         const eventId = callJson?.event_id;
         if (!eventId) continue;
 
+        const remainingForSse = MAX_TOTAL_MS - (Date.now() - startedAt);
+        if (remainingForSse < 5000) break;
+
         const sseRes = await fetch(`${space.base}/gradio_api/call/${space.endpoint}/${eventId}`, {
           headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(75000)
+          signal: AbortSignal.timeout(Math.min(space.sseTimeoutMs, remainingForSse))
         });
 
         if (!sseRes.ok) {
@@ -1028,8 +1044,14 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
         const sseText = await sseRes.text();
         const lines = sseText.split("\n");
         let isComplete = false;
+        let isError = false;
 
         for (const line of lines) {
+          if (line.startsWith("event: error")) {
+            isError = true;
+            errors.push(`${space.name} #${i + 1}: Space error`);
+            break;
+          }
           if (line.startsWith("event: complete")) isComplete = true;
           if (isComplete && line.startsWith("data:")) {
             let parsed = null;
@@ -1059,6 +1081,8 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
             }
           }
         }
+
+        if (isError) continue;
       } catch (e) {
         errors.push(`${space.name} #${i + 1}: ${cleanErrorText(e.message || e)}`);
       }
