@@ -123,7 +123,8 @@ export default {
       }
 
       if (action === "video" || action === "generate_video" || action === "storyboard") {
-        const videoResult = await generateStoryboardVideo(prompt, title, env);
+        const forceStoryboard = action === "storyboard";
+        const videoResult = await generateAiVideo(prompt, title, env, { forceStoryboard });
         return new Response(JSON.stringify(videoResult), {
           status: videoResult.ok ? 200 : 502,
           headers: corsHeaders
@@ -882,4 +883,158 @@ async function generateStoryboardVideo(topic, customTitle, env) {
     scenes: generatedScenes,
     ...(anySuccess ? {} : { error: { message: firstError } })
   };
+}
+
+
+function findGradioVideoUrl(node, spaceBase) {
+  if (!node) return "";
+  if (typeof node === "string") {
+    if (/^https?:\/\/.+\.(?:mp4|webm|mov)(?:\?|$)/i.test(node)) return node;
+    if (/\.(?:mp4|webm|mov)$/i.test(node) && node.startsWith("/")) {
+      return `${spaceBase}/gradio_api/file=${node}`;
+    }
+    return "";
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findGradioVideoUrl(item, spaceBase);
+      if (found) return found;
+    }
+    return "";
+  }
+  if (typeof node === "object") {
+    if (typeof node.url === "string" && (node.url.includes(".mp4") || node.url.includes("gradio_api/file="))) {
+      return node.url;
+    }
+    if (typeof node.path === "string" && /\.(?:mp4|webm|mov)$/i.test(node.path)) {
+      return `${spaceBase}/gradio_api/file=${node.path}`;
+    }
+    for (const val of Object.values(node)) {
+      const found = findGradioVideoUrl(val, spaceBase);
+      if (found) return found;
+    }
+  }
+  return "";
+}
+
+async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens, errors) {
+  if (!tokens || tokens.length === 0) {
+    errors.push("HF-Video: لا توجد مفاتيح Hugging Face");
+    return null;
+  }
+
+  const videoPrompt = `${englishTopic}, cinematic smooth camera motion, realistic lighting, high quality, detailed`;
+
+  const spaces = [
+    {
+      name: "LTX-Video-Distilled",
+      base: "https://lightricks-ltx-video-distilled.hf.space",
+      endpoint: "text_to_video",
+      buildData: (p) => [p, "worst quality, inconsistent motion, blurry, jittery, distorted", null, "", 512, 704, "text-to-video", 3, 9, 42, true, 1, true]
+    },
+    {
+      name: "Wan2.1-T2V",
+      base: "https://wan-ai-wan2-1.hf.space",
+      endpoint: "t2v_generation_async",
+      buildData: (p) => [p, "720*1280", -1]
+    }
+  ];
+
+  for (const space of spaces) {
+    for (let i = 0; i < Math.min(2, tokens.length); i++) {
+      const token = tokens[i];
+      try {
+        const callRes = await fetch(`${space.base}/gradio_api/call/${space.endpoint}`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({ data: space.buildData(videoPrompt) }),
+          signal: AbortSignal.timeout(10000)
+        });
+
+        if (!callRes.ok) {
+          errors.push(`${space.name} #${i + 1}: HTTP ${callRes.status}`);
+          continue;
+        }
+
+        const callJson = await callRes.json().catch(() => null);
+        const eventId = callJson?.event_id;
+        if (!eventId) continue;
+
+        const sseRes = await fetch(`${space.base}/gradio_api/call/${space.endpoint}/${eventId}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(55000)
+        });
+
+        if (!sseRes.ok) {
+          errors.push(`${space.name} #${i + 1}: SSE HTTP ${sseRes.status}`);
+          continue;
+        }
+
+        const sseText = await sseRes.text();
+        const lines = sseText.split("\n");
+        let isComplete = false;
+
+        for (const line of lines) {
+          if (line.startsWith("event: complete")) isComplete = true;
+          if (isComplete && line.startsWith("data:")) {
+            let parsed = null;
+            try {
+              parsed = JSON.parse(line.slice(5).trim());
+            } catch {}
+
+            const fileUrl = findGradioVideoUrl(parsed, space.base);
+            if (fileUrl) {
+              const vidRes = await fetch(fileUrl, {
+                headers: { Authorization: `Bearer ${token}` },
+                signal: AbortSignal.timeout(15000)
+              });
+              if (vidRes.ok) {
+                const buf = await vidRes.arrayBuffer();
+                if (buf && buf.byteLength > 4000 && buf.byteLength <= 10 * 1024 * 1024) {
+                  const mime = (vidRes.headers.get("content-type") || "video/mp4").split(";")[0].trim();
+                  const b64 = arrayBufferToBase64(buf);
+                  return {
+                    b64,
+                    mime: mime.startsWith("video/") ? mime : "video/mp4",
+                    provider: `HF ZeroGPU (${space.name} #${i + 1})`
+                  };
+                }
+              }
+            }
+          }
+        }
+      } catch (e) {
+        errors.push(`${space.name} #${i + 1}: ${cleanErrorText(e.message || e)}`);
+      }
+    }
+  }
+
+  return null;
+}
+
+async function generateAiVideo(topic, customTitle, env, opts = {}) {
+  const displayTitle = customTitle || (/[\u0600-\u06FF]/.test(topic) ? topic : "فيديو بالذكاء الاصطناعي");
+  const englishTopic = await translateArabicPrompt(topic, env);
+
+  if (!opts.forceStoryboard) {
+    const hfTokens = getHfTokens(env);
+    const videoErrors = [];
+    const realVid = await tryHuggingFaceZeroGpuVideo(englishTopic, hfTokens, videoErrors);
+    if (realVid && realVid.b64) {
+      return {
+        ok: true,
+        type: "real_video",
+        title: displayTitle,
+        provider: realVid.provider,
+        mimeType: realVid.mime,
+        videoBase64: realVid.b64,
+        videoUrl: `data:${realVid.mime};base64,${realVid.b64}`
+      };
+    }
+  }
+
+  return await generateStoryboardVideo(topic, customTitle, env);
 }
