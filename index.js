@@ -1,6 +1,6 @@
 const HF_TOKENS = [
-  // لا تضع أي مفاتيح هنا — أضفها في Cloudflare Dashboard -> Variables and Secrets
-  // وسيقرأها الكود تلقائياً عبر getHfTokens(env)
+  // أضف مفاتيح Hugging Face من لوحة تحكم Cloudflare داخل Variables and Secrets
+  // وسيقرأها الكود تلقائياً عبر الدالة getHfTokens(env)
 ];
 
 export default {
@@ -36,12 +36,9 @@ export default {
           return new Response(
             JSON.stringify({
               status: "ok",
-              version: "2.0",
-              service: "Karam AI Media Worker v2 (Cloudflare + HF-Inference/ZeroGPU + Gemini/Fal Optional + AI Horde + Pollinations)",
+              service: "Karam AI Media Worker (Cloudflare + HF Router/ZeroGPU + AI Horde + Pollinations)",
               cfAiBound: Boolean(env && env.AI),
-              hfTokensCount: getHfTokens(env).length,
-              geminiKeyBound: Boolean(env && env.GEMINI_API_KEY),
-              falKeyBound: Boolean(env && env.FAL_KEY)
+              hfTokensCount: getHfTokens(env).length
             }),
             { headers: corsHeaders }
           );
@@ -134,11 +131,7 @@ export default {
 
       if (action === "video" || action === "generate_video" || action === "storyboard") {
         const forceStoryboard = action === "storyboard";
-        const videoResult = await generateAiVideo(prompt, title, env, {
-          forceStoryboard,
-          width: postData.width ? width : 576,
-          height: postData.height ? height : 1024
-        });
+        const videoResult = await generateAiVideo(prompt, title, env, { forceStoryboard });
         return new Response(JSON.stringify(videoResult), {
           status: videoResult.ok ? 200 : 502,
           headers: corsHeaders
@@ -216,7 +209,7 @@ function detectMimeFromBase64(b64) {
   if (head.startsWith("/9j/")) return "image/jpeg";
   if (head.startsWith("iVBOR")) return "image/png";
   if (head.startsWith("UklGR")) return "image/webp";
-  return "image/jpeg";
+  return "image/webp";
 }
 
 function snapDimension64(val, fallback) {
@@ -225,7 +218,7 @@ function snapDimension64(val, fallback) {
 }
 
 function cleanErrorText(raw) {
-  return String(raw || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+  return String(raw || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
 }
 
 function sleep(ms) {
@@ -249,13 +242,6 @@ function extractArabicOverlay(rawPrompt) {
   return "";
 }
 
-function promptRequestsHuman(raw, translated) {
-  const combined = `${raw || ""} ${translated || ""}`.toLowerCase();
-  return /(رجل|امرأة|امراة|بنت|فتاة|شاب|ولد|طفل|أطفال|اطفال|شخص|أشخاص|اشخاص|انسان|إنسان|وجه|وجوه|عائلة|اسرة|أسرة|طبيب|مهندس|طاهي|شيف|مذيع|ممثل|لاعب|عروس|سيدة|شخصية|بورتريه|سيلفي|معلم|طالب|\b(?:man|woman|girl|boy|person|people|human|face|portrait|selfie|child|kid|family|chef|doctor|model|actor|character|athlete|crowd|businessman|businesswoman|creator|presenter|lady|guy)\b)/i.test(
-    combined
-  );
-}
-
 async function translateArabicPrompt(text, env) {
   const clean = String(text || "").trim();
   if (!clean || !/[\u0600-\u06FF]/.test(clean)) return clean;
@@ -271,7 +257,7 @@ async function translateArabicPrompt(text, env) {
 
   if (!/[\u0600-\u06FF]/.test(coreTopic)) return coreTopic;
 
-  // 1) Google Translate
+  // 1) Google Translate (أدق ترجمة للجمل العربية الكاملة والعامية المصرية دون تقطيع)
   try {
     const gtRes = await fetch(
       `https://translate.googleapis.com/translate_a/single?client=gtx&sl=ar&tl=en&dt=t&q=${encodeURIComponent(coreTopic)}`,
@@ -291,7 +277,7 @@ async function translateArabicPrompt(text, env) {
     }
   } catch {}
 
-  // 2) Cloudflare Workers AI (m2m100)
+  // 2) Cloudflare Workers AI (m2m100) كبديل ثانٍ
   if (env && env.AI) {
     try {
       const tr = await env.AI.run("@cf/meta/m2m100-1.2b", {
@@ -306,7 +292,7 @@ async function translateArabicPrompt(text, env) {
     } catch {}
   }
 
-  // 3) MyMemory
+  // 3) MyMemory كبديل ثالث
   try {
     const mmRes = await fetch(
       `https://api.mymemory.translated.net/get?q=${encodeURIComponent(coreTopic)}&langpair=ar|en`,
@@ -329,10 +315,7 @@ async function translateArabicPrompt(text, env) {
 }
 
 const SAFE_NEGATIVE_PROMPT =
-  "nsfw, nude, nudity, naked, sexual, explicit, erotica, porn, lingerie, bikini, revealing clothes, gore, violence, blood, worst quality, low quality, inconsistent motion, blurry, jittery, distorted, deformed, bad anatomy, mutated, glitch, artifacts, text, watermark, logo";
-
-const NO_PEOPLE_NEGATIVE =
-  "person, people, human, humans, man, woman, face, faces, portrait, selfie, crowd, silhouette";
+  "nsfw, nude, nudity, naked, sexual, explicit, erotica, porn, lingerie, bikini, revealing clothes, gore, violence, blood, worst quality, low quality, inconsistent motion, blurry, jittery, distorted, deformed, bad anatomy, mutated, glitch, artifacts";
 
 function isUnsafeMediaPrompt(text) {
   const s = String(text || "").toLowerCase();
@@ -341,131 +324,28 @@ function isUnsafeMediaPrompt(text) {
   );
 }
 
-/**
- * Clean subject-first prompt builder:
- * - Removed the word "modest" (which previously tricked FLUX.1 & LTX-Video into drawing random people!)
- * - Automatically enforces no-people when the prompt describes objects, food, products, cars, nature, or places.
- */
 async function buildCleanPrompt(rawPrompt, env) {
   const arabicText = extractArabicOverlay(rawPrompt);
   const stripped = String(rawPrompt || "").replace(/['"«»][^'"«»]*['"«»]/g, "").trim();
   const translated = await translateArabicPrompt(stripped || rawPrompt, env);
-  const wantsHuman = promptRequestsHuman(stripped || rawPrompt, translated);
-  const cleanTranslated = translated.replace(/\bportrait\b/gi, wantsHuman ? "portrait" : "vertical frame").trim();
-  const hasNoPeople = /no\s+people|no\s+humans|no\s+faces/i.test(cleanTranslated);
-  const guard = !wantsHuman && !hasNoPeople ? ", empty scene, strictly no people, no humans, no faces" : "";
-  const scenePrompt = `${cleanTranslated}${guard}, ultra sharp, rich lighting, safe for work, clean visual scene, no text, no watermark`;
-  const negativePrompt = wantsHuman ? SAFE_NEGATIVE_PROMPT : `${SAFE_NEGATIVE_PROMPT}, ${NO_PEOPLE_NEGATIVE}`;
-  return { scenePrompt, negativePrompt, arabicText, translatedTopic: cleanTranslated, wantsHuman };
+  const scenePrompt = `${translated}, photorealistic, high quality, detailed, safe for work, modest, clean visual scene, no text, no watermark`;
+  return { scenePrompt, arabicText, translatedTopic: translated };
 }
 
-// 0. [اختياري للحل الدائم] fal.ai FLUX Pro / Schnell (يعمل تلقائياً لو أضفت FAL_KEY في Cloudflare Secrets)
-async function tryFalAiImage(scenePrompt, w, h, env, errors) {
-  const falKey = String(env?.FAL_KEY || "").trim();
-  if (!falKey) return null;
-  try {
-    const res = await fetch("https://fal.run/fal-ai/flux/schnell", {
-      method: "POST",
-      headers: {
-        Authorization: `Key ${falKey}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        prompt: scenePrompt,
-        image_size: { width: w, height: h },
-        num_inference_steps: 4,
-        num_images: 1,
-        enable_safety_checker: true
-      }),
-      signal: AbortSignal.timeout(18000)
-    });
-    if (res.ok) {
-      const json = await res.json();
-      const imgUrl = json?.images?.[0]?.url;
-      if (imgUrl) {
-        const imgRes = await fetch(imgUrl, { signal: AbortSignal.timeout(10000) });
-        if (imgRes.ok) {
-          const buf = await imgRes.arrayBuffer();
-          if (buf && buf.byteLength > 500) {
-            return {
-              b64: arrayBufferToBase64(buf),
-              mime: imgRes.headers.get("content-type") || detectImageMime(buf),
-              provider: "fal.ai (FLUX.1-Schnell)"
-            };
-          }
-        }
-      }
-    } else {
-      errors.push(`fal.ai (${res.status}): ${cleanErrorText(await res.text().catch(() => ""))}`);
-    }
-  } catch (e) {
-    errors.push(`fal.ai: ${cleanErrorText(e.message || e)}`);
-  }
-  return null;
-}
-
-// 0b. [اختياري للحل الدائم] Gemini Native Image (يعمل تلقائياً لو أضفت GEMINI_API_KEY مفوّتر في Cloudflare Secrets)
-async function tryGeminiImage(scenePrompt, env, errors) {
-  const apiKey = String(env?.GEMINI_API_KEY || "").trim();
-  if (!apiKey) return null;
-  const models = ["gemini-3.1-flash-image", "gemini-2.5-flash-image"];
-  for (const model of models) {
-    try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": apiKey
-          },
-          body: JSON.stringify({
-            contents: [{ role: "user", parts: [{ text: scenePrompt }] }],
-            generationConfig: { responseModalities: ["IMAGE"] }
-          }),
-          signal: AbortSignal.timeout(20000)
-        }
-      );
-      if (res.ok) {
-        const json = await res.json();
-        const parts = json?.candidates?.[0]?.content?.parts || [];
-        const imgPart = parts.find((p) => p?.inlineData?.data);
-        if (imgPart?.inlineData?.data) {
-          return {
-            b64: imgPart.inlineData.data,
-            mime: imgPart.inlineData.mimeType || detectMimeFromBase64(imgPart.inlineData.data),
-            provider: `Gemini (${model})`
-          };
-        }
-      } else {
-        const txt = await res.text().catch(() => "");
-        if (res.status === 429) {
-          errors.push("Gemini Image: يحتاج تفعيل الفوترة");
-          break;
-        }
-        errors.push(`Gemini (${res.status}): ${cleanErrorText(txt)}`);
-      }
-    } catch (e) {
-      errors.push(`Gemini: ${cleanErrorText(e.message || e)}`);
-    }
-  }
-  return null;
-}
-
-// 1. المحرك الأول: Cloudflare Workers AI (مع دعم الأبعاد الحقيقية width/height!)
-async function tryCloudflareAI(scenePrompt, w, h, env, errors) {
+// 1. المحرك الأول: Cloudflare Workers AI
+async function tryCloudflareAI(scenePrompt, env, errors) {
   if (!env || !env.AI) return null;
 
   const cfModels = [
-    { id: "@cf/black-forest-labs/flux-1-schnell", params: { prompt: scenePrompt, steps: 4, width: w, height: h } },
-    { id: "@cf/leonardo/lucid-origin", params: { prompt: scenePrompt, width: w, height: h } }
+    { id: "@cf/black-forest-labs/flux-1-schnell", params: { prompt: scenePrompt, steps: 4 } },
+    { id: "@cf/leonardo/lucid-origin", params: { prompt: scenePrompt } }
   ];
 
   for (const m of cfModels) {
     try {
       const aiRes = await env.AI.run(m.id, m.params);
       let base64Img = "";
-      let mime = "image/jpeg";
+      let mime = "image/png";
 
       if (aiRes && typeof aiRes === "object" && aiRes.image) {
         base64Img = aiRes.image;
@@ -496,63 +376,84 @@ async function tryCloudflareAI(scenePrompt, w, h, env, errors) {
   return null;
 }
 
-// 2. المحرك الثاني: المسار الرسمي الجديد العامل لـ Hugging Face (hf-inference + ZeroGPU Space)
-async function tryHuggingFace(scenePrompt, negativePrompt, w, h, tokens, keyOffset, errors) {
+// 2. المحرك الثاني: المسار الصحيح لـ Hugging Face (Inference Providers + ZeroGPU Space)
+async function tryHuggingFace(scenePrompt, tokens, keyOffset, errors) {
   if (!tokens || tokens.length === 0) return null;
 
-  // أ) المسار الرسمي العامل لـ Hugging Face Inference Providers (بدلاً من /together و /nebius و /nscale المعطلة!)
-  const hfModels = [
+  const providers = [
     {
-      name: "HF-FLUX.1-Schnell",
-      url: "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell",
-      body: { inputs: scenePrompt, parameters: { width: w, height: h, num_inference_steps: 4 } }
+      name: "HF-Together",
+      url: "https://router.huggingface.co/together/v1/images/generations",
+      model: "black-forest-labs/FLUX.1-schnell-Free"
     },
     {
-      name: "HF-SDXL-1.0",
-      url: "https://router.huggingface.co/hf-inference/models/stabilityai/stable-diffusion-xl-base-1.0",
-      body: { inputs: scenePrompt, parameters: { width: w, height: h, negative_prompt: negativePrompt } }
+      name: "HF-Nebius",
+      url: "https://router.huggingface.co/nebius/v1/images/generations",
+      model: "black-forest-labs/flux-schnell"
+    },
+    {
+      name: "HF-Nscale",
+      url: "https://router.huggingface.co/nscale/v1/images/generations",
+      model: "black-forest-labs/FLUX.1-schnell"
     }
   ];
 
-  for (let i = 0; i < Math.min(2, tokens.length); i++) {
+  // أ) مسار Inference Providers الموحد
+  for (let i = 0; i < tokens.length; i++) {
     const idx = (i + (keyOffset || 0)) % tokens.length;
     const token = tokens[idx];
 
-    for (const m of hfModels) {
+    for (const p of providers) {
       try {
-        const res = await fetch(m.url, {
+        const res = await fetch(p.url, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-            Accept: "image/jpeg"
+            "Content-Type": "application/json"
           },
-          body: JSON.stringify(m.body),
-          signal: AbortSignal.timeout(15000)
+          body: JSON.stringify({
+            model: p.model,
+            prompt: scenePrompt,
+            response_format: "b64_json"
+          }),
+          signal: AbortSignal.timeout(12000)
         });
 
-        const cType = (res.headers.get("content-type") || "").toLowerCase();
-        if (res.ok && cType.startsWith("image/")) {
-          const buf = await res.arrayBuffer();
-          if (buf && buf.byteLength > 500) {
+        if (res.ok) {
+          const json = await res.json();
+          const b64 = json?.data?.[0]?.b64_json;
+          if (b64 && b64.length > 200) {
             return {
-              b64: arrayBufferToBase64(buf),
-              mime: cType.split(";")[0] || detectImageMime(buf),
-              provider: `${m.name} #${idx + 1}`
+              b64,
+              mime: detectMimeFromBase64(b64),
+              provider: `${p.name} #${idx + 1}`
             };
+          }
+          const imgUrl = json?.data?.[0]?.url;
+          if (imgUrl) {
+            const imgRes = await fetch(imgUrl, { signal: AbortSignal.timeout(8000) });
+            if (imgRes.ok) {
+              const buf = await imgRes.arrayBuffer();
+              if (buf && buf.byteLength > 500) {
+                return {
+                  b64: arrayBufferToBase64(buf),
+                  mime: imgRes.headers.get("content-type") || detectImageMime(buf),
+                  provider: `${p.name} #${idx + 1}`
+                };
+              }
+            }
           }
         } else {
           const errTxt = await res.text().catch(() => "");
-          errors.push(`${m.name} #${idx + 1} (${res.status}): ${cleanErrorText(errTxt)}`);
-          if (res.status === 401 || res.status === 402) break; // مفتاح غير صالح أو رصيده انتهى، انتقل للمفتاح التالي
+          errors.push(`${p.name} #${idx + 1} (${res.status}): ${cleanErrorText(errTxt)}`);
         }
       } catch (e) {
-        errors.push(`${m.name} #${idx + 1}: ${cleanErrorText(e.message || e)}`);
+        errors.push(`${p.name} #${idx + 1}: ${cleanErrorText(e.message || e)}`);
       }
     }
   }
 
-  // ب) مسار Hugging Face ZeroGPU Space المجاني (مع تمرير الأبعاد الفعلية w, h!)
+  // ب) مسار Hugging Face ZeroGPU Space المجاني (5 دقائق يومياً بدون رصيد Credits)
   const spaceBase = "https://black-forest-labs-flux-1-schnell.hf.space";
   for (let i = 0; i < Math.min(2, tokens.length); i++) {
     const idx = (i + (keyOffset || 0)) % tokens.length;
@@ -566,9 +467,9 @@ async function tryHuggingFace(scenePrompt, negativePrompt, w, h, tokens, keyOffs
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
-          data: [scenePrompt, 0, true, w, h, 4]
+          data: [scenePrompt, 0, true, 768, 768, 4]
         }),
-        signal: AbortSignal.timeout(8000)
+        signal: AbortSignal.timeout(7000)
       });
 
       if (!callRes.ok) continue;
@@ -578,7 +479,7 @@ async function tryHuggingFace(scenePrompt, negativePrompt, w, h, tokens, keyOffs
 
       const sseRes = await fetch(`${spaceBase}/gradio_api/call/infer/${eventId}`, {
         headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(16000)
+        signal: AbortSignal.timeout(15000)
       });
 
       if (sseRes.ok) {
@@ -621,23 +522,20 @@ async function tryHuggingFace(scenePrompt, negativePrompt, w, h, tokens, keyOffs
   return null;
 }
 
-// 3. المحرك الثالث: AI Horde (توليد وتعديل صور مجاني مع Negative Prompt صارم لمنع البشر العشوائيين)
-async function tryAiHorde(scenePrompt, negativePrompt, sourceB64, w, h, errors) {
+// 3. المحرك الثالث: AI Horde (توليد وتعديل صور مجاني 100% بدون مفتاح أو رصيد)
+async function tryAiHorde(scenePrompt, sourceB64, errors) {
   const hordeHeaders = {
     "Content-Type": "application/json",
     apikey: "0000000000",
-    "Client-Agent": "KaramAI:2.0:karamegy.github.io"
+    "Client-Agent": "KaramAI:1.0:karamegy.github.io"
   };
-
-  const hordeW = w < h ? 512 : 512;
-  const hordeH = w < h ? 768 : 512;
 
   try {
     const payload = {
-      prompt: `${scenePrompt} ### ${negativePrompt || SAFE_NEGATIVE_PROMPT}`,
+      prompt: `${scenePrompt} ### ${SAFE_NEGATIVE_PROMPT}, text, watermark, signature`,
       params: {
-        width: hordeW,
-        height: hordeH,
+        width: 512,
+        height: 512,
         steps: 20,
         n: 1,
         sampler_name: "k_euler_a",
@@ -666,10 +564,10 @@ async function tryAiHorde(scenePrompt, negativePrompt, sourceB64, w, h, errors) 
     const jobId = submitJson?.id;
     if (!jobId) return null;
 
-    for (let attempt = 0; attempt < 7; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       await sleep(2000);
       const checkRes = await fetch(`https://aihorde.net/api/v2/generate/check/${jobId}`, {
-        headers: { "Client-Agent": "KaramAI:2.0:karamegy.github.io" },
+        headers: { "Client-Agent": "KaramAI:1.0:karamegy.github.io" },
         signal: AbortSignal.timeout(4000)
       });
       if (!checkRes.ok) continue;
@@ -678,7 +576,7 @@ async function tryAiHorde(scenePrompt, negativePrompt, sourceB64, w, h, errors) 
       if (checkJson?.faulted) return null;
       if (checkJson?.done) {
         const statusRes = await fetch(`https://aihorde.net/api/v2/generate/status/${jobId}`, {
-          headers: { "Client-Agent": "KaramAI:2.0:karamegy.github.io" },
+          headers: { "Client-Agent": "KaramAI:1.0:karamegy.github.io" },
           signal: AbortSignal.timeout(6000)
         });
         if (statusRes.ok) {
@@ -718,20 +616,19 @@ async function tryAiHorde(scenePrompt, negativePrompt, sourceB64, w, h, errors) 
   return null;
 }
 
-// 4. المحرك الرابع: Pollinations AI (بطول وصف كامل 140 حرفاً + منع البشر العشوائيين)
-async function tryPollinationsFree(translatedTopic, wantsHuman, width, height, keyOffset, errors) {
-  const shortClean = cleanSearchKeywords(translatedTopic, 140);
+// 4. المحرك الرابع: Pollinations AI
+async function tryPollinationsFree(translatedTopic, width, height, keyOffset, errors) {
+  const shortClean = cleanSearchKeywords(translatedTopic);
   const seed = Math.floor(Math.random() * 999999) + (keyOffset || 0);
-  const guard = wantsHuman ? "" : ", no people, no humans, no faces";
 
   try {
-    const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(shortClean + guard + ", photorealistic 8k")}?width=${width}&height=${height}&seed=${seed}&nologo=true&model=flux`;
+    const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(shortClean + ", photorealistic, high quality")}?width=${width}&height=${height}&seed=${seed}&nologo=true`;
     const res = await fetch(url, {
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/127.0.0.0 Safari/537.36",
         Accept: "image/*"
       },
-      signal: AbortSignal.timeout(12000)
+      signal: AbortSignal.timeout(10000)
     });
 
     const contentType = (res.headers.get("content-type") || "").toLowerCase();
@@ -740,8 +637,8 @@ async function tryPollinationsFree(translatedTopic, wantsHuman, width, height, k
       if (buf && buf.byteLength > 500) {
         return {
           b64: arrayBufferToBase64(buf),
-          mime: contentType.split(";")[0] || detectImageMime(buf),
-          provider: "Pollinations AI (FLUX)"
+          mime: contentType || detectImageMime(buf),
+          provider: "Pollinations AI"
         };
       }
     } else {
@@ -754,11 +651,11 @@ async function tryPollinationsFree(translatedTopic, wantsHuman, width, height, k
   return null;
 }
 
-// 5. المحرك الخامس: Wikimedia Commons HD (احتياطي طوارئ أخير بالكلمات المفتاحية الدقيقة)
+// 5. المحرك الخامس: Wikimedia Commons HD (احتياطي مضمون 100%)
 async function tryWikimediaFallback(searchTopic, keyOffset, errors) {
-  const words = cleanSearchKeywords(searchTopic, 80)
+  const words = cleanSearchKeywords(searchTopic)
     .split(/\s+/)
-    .filter((w) => w.length > 2 && !/^(the|and|with|for|from|into|over|under|in|on|at|of|a|an|no|people|humans|faces|empty|scene|strictly|vertical|frame|shot|wide|close)$/i.test(w));
+    .filter((w) => w.length > 2 && !/^(the|and|with|for|from|into|over|under|in|on|at|of|a|an)$/i.test(w));
 
   const queries = [];
   if (words.length >= 2) queries.push(words.slice(0, 2).join(" "));
@@ -766,13 +663,13 @@ async function tryWikimediaFallback(searchTopic, keyOffset, errors) {
   queries.push("nature landscape");
 
   const wmHeaders = {
-    "User-Agent": "KaramAI/2.0 (https://karamegy.github.io/; dev@karamegy.github.io)",
+    "User-Agent": "KaramAI/1.0 (https://karamegy.github.io/; dev@karamegy.github.io)",
     Accept: "application/json"
   };
 
   for (const q of [...new Set(queries)]) {
     try {
-      const wmUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(q)}&gsrnamespace=6&gsrlimit=8&prop=imageinfo&iiprop=url|mime&iiurlwidth=800&format=json&origin=*`;
+      const wmUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(q)}&gsrnamespace=6&gsrlimit=10&prop=imageinfo&iiprop=url|mime&iiurlwidth=800&format=json&origin=*`;
       const wmRes = await fetch(wmUrl, {
         headers: wmHeaders,
         signal: AbortSignal.timeout(6000)
@@ -787,7 +684,7 @@ async function tryWikimediaFallback(searchTopic, keyOffset, errors) {
         });
 
         if (pages.length > 0) {
-          for (let attempt = 0; attempt < Math.min(2, pages.length); attempt++) {
+          for (let attempt = 0; attempt < Math.min(3, pages.length); attempt++) {
             const pick = pages[((keyOffset || 0) + attempt) % pages.length];
             const info = pick.imageinfo[0];
             const imgUrl = info.thumburl || info.url;
@@ -803,7 +700,7 @@ async function tryWikimediaFallback(searchTopic, keyOffset, errors) {
               if (buf && buf.byteLength > 500) {
                 return {
                   b64: arrayBufferToBase64(buf),
-                  mime: cType.split(";")[0] || detectImageMime(buf),
+                  mime: cType || detectImageMime(buf),
                   provider: "Karam Visual HD"
                 };
               }
@@ -819,21 +716,21 @@ async function tryWikimediaFallback(searchTopic, keyOffset, errors) {
   return null;
 }
 
-function cleanSearchKeywords(text, maxLen = 120) {
+function cleanSearchKeywords(text) {
   return (
     String(text || "nature sun sky")
       .replace(
-        /photorealistic|high quality|detailed|clean visual scene|no text|no watermark|8k|cinematic|wide establishing shot of|detailed close up shot highlighting textures of|inspiring final wide angle scene of|dramatic volumetric lighting|golden hour rim lighting|high resolution|safe for work|ultra sharp|rich lighting/gi,
+        /photorealistic|high quality|detailed|clean visual scene|no text|no watermark|8k|cinematic|wide establishing shot of|detailed close up shot highlighting textures of|inspiring final wide angle scene of|dramatic volumetric lighting|golden hour rim lighting|high resolution/gi,
         ""
       )
       .replace(/[^\w\s]/g, " ")
       .replace(/\s+/g, " ")
       .trim()
-      .slice(0, maxLen) || "nature sunset"
+      .slice(0, 60) || "nature sunset"
   );
 }
 
-// تعديل الصور المرفقة (Img2Img)
+// تعديل الصور المرفقة
 async function handleImageEdit(sourceB64, rawPrompt, opts, env) {
   const arabicText = extractArabicOverlay(rawPrompt);
   const stripped = String(rawPrompt || "").replace(/['"«»][^'"«»]*['"«»]/g, "").trim();
@@ -861,7 +758,7 @@ async function handleImageEdit(sourceB64, rawPrompt, opts, env) {
     }
   }
 
-  const hordeEdit = await tryAiHorde(editPrompt, SAFE_NEGATIVE_PROMPT, sourceB64, 512, 768, errors);
+  const hordeEdit = await tryAiHorde(editPrompt, sourceB64, errors);
   if (hordeEdit && hordeEdit.b64) {
     const dataUrl = `data:${hordeEdit.mime};base64,${hordeEdit.b64}`;
     return {
@@ -915,21 +812,16 @@ async function handleVideoEdit(framesBase64, rawPrompt, opts, env) {
 
 async function generateImage(rawPrompt, opts, env) {
   let scenePrompt = rawPrompt;
-  let negativePrompt = SAFE_NEGATIVE_PROMPT;
   let arabicText = "";
   let translatedTopic = rawPrompt;
-  let wantsHuman = promptRequestsHuman(rawPrompt, rawPrompt);
 
   if (!opts.skipTranslate) {
     const built = await buildCleanPrompt(rawPrompt, env);
     scenePrompt = built.scenePrompt;
-    negativePrompt = built.negativePrompt;
     arabicText = built.arabicText;
     translatedTopic = built.translatedTopic;
-    wantsHuman = built.wantsHuman;
   } else {
     translatedTopic = opts.searchTopic || rawPrompt;
-    if (!wantsHuman) negativePrompt = `${SAFE_NEGATIVE_PROMPT}, ${NO_PEOPLE_NEGATIVE}`;
   }
 
   const hfTokens = getHfTokens(env);
@@ -939,12 +831,10 @@ async function generateImage(rawPrompt, opts, env) {
   const errors = [];
 
   const engines = [
-    () => tryFalAiImage(scenePrompt, w, h, env, errors),
-    () => tryGeminiImage(scenePrompt, env, errors),
-    () => tryCloudflareAI(scenePrompt, w, h, env, errors),
-    () => tryHuggingFace(scenePrompt, negativePrompt, w, h, hfTokens, keyOffset, errors),
-    () => tryAiHorde(scenePrompt, negativePrompt, null, w, h, errors),
-    () => tryPollinationsFree(translatedTopic, wantsHuman, w, h, keyOffset, errors),
+    () => tryCloudflareAI(scenePrompt, env, errors),
+    () => tryHuggingFace(scenePrompt, hfTokens, keyOffset, errors),
+    () => tryAiHorde(scenePrompt, null, errors),
+    () => tryPollinationsFree(translatedTopic, w, h, keyOffset, errors),
     () => tryWikimediaFallback(translatedTopic, keyOffset, errors)
   ];
 
@@ -974,55 +864,50 @@ async function generateImage(rawPrompt, opts, env) {
   };
 }
 
-async function generateStoryboardVideo(topic, customTitle, env, opts = {}) {
+async function generateStoryboardVideo(topic, customTitle, env) {
   const hasArabic = /[\u0600-\u06FF]/.test(topic) || /[\u0600-\u06FF]/.test(customTitle);
   const displayTitle = customTitle || (/[\u0600-\u06FF]/.test(topic) ? topic : "فيديو إعلاني بالذكاء الاصطناعي");
   const englishTopic = await translateArabicPrompt(topic, env);
-  const wantsHuman = promptRequestsHuman(topic, englishTopic);
-  const guard = wantsHuman ? "" : ", empty uninhabited scene, strictly no people, no humans, no faces";
-  const w = snapDimension64(opts.width, 576);
-  const h = snapDimension64(opts.height, 1024);
 
   const scenes = [
     {
       narration: hasArabic ? `${displayTitle} - رؤية متكاملة` : topic,
-      imagePrompt: `${englishTopic}, cinematic wide establishing shot, 8k sharp focus${guard}, no text`
+      imagePrompt: `Cinematic wide establishing shot of ${englishTopic}, 8k, photorealistic, clean visual scene, no text`
     },
     {
       narration: hasArabic ? "تفاصيل دقيقة وجودة عالية" : "Closer look at fine details",
-      imagePrompt: `${englishTopic}, macro close-up highlighting crisp textures, dramatic studio lighting${guard}, no text`
+      imagePrompt: `Detailed close up shot highlighting textures of ${englishTopic}, dramatic volumetric lighting, no text`
     },
     {
       narration: hasArabic ? "إبداع يصنع الفارق" : "Epic final showcase",
-      imagePrompt: `${englishTopic}, dramatic golden hour rim lighting finale angle, high resolution${guard}, no text`
+      imagePrompt: `Inspiring final wide angle scene of ${englishTopic}, golden hour rim lighting, high resolution, no text`
     }
   ];
 
-  // تنفيذ متسلسل ذكي يتفادى حد الـ 50 subrequest في Cloudflare عند امتلاء الحصة اليومية
-  const generatedScenes = [];
-  for (let idx = 0; idx < scenes.length; idx++) {
-    const sc = scenes[idx];
-    const img = await generateImage(
-      sc.imagePrompt,
-      {
-        width: w,
-        height: h,
-        keyOffset: idx,
-        skipTranslate: true,
-        searchTopic: englishTopic
-      },
-      env
-    );
-    generatedScenes.push({
-      sceneNumber: idx + 1,
-      narration: sc.narration,
-      cameraMotion: idx === 0 ? "zoom-in" : idx === 1 ? "pan-right" : "zoom-out",
-      durationSec: 4,
-      provider: img.provider || "",
-      imageDataUrl: img.ok ? img.dataUrl : "",
-      error: img.ok ? null : img.error
-    });
-  }
+  const generatedScenes = await Promise.all(
+    scenes.map(async (sc, idx) => {
+      const img = await generateImage(
+        sc.imagePrompt,
+        {
+          width: 768,
+          height: 448,
+          keyOffset: idx,
+          skipTranslate: true,
+          searchTopic: englishTopic
+        },
+        env
+      );
+      return {
+        sceneNumber: idx + 1,
+        narration: sc.narration,
+        cameraMotion: idx === 0 ? "zoom-in" : idx === 1 ? "pan-right" : "zoom-out",
+        durationSec: 4,
+        provider: img.provider || "",
+        imageDataUrl: img.ok ? img.dataUrl : "",
+        error: img.ok ? null : img.error
+      };
+    })
+  );
 
   const anySuccess = generatedScenes.some((s) => Boolean(s.imageDataUrl));
   const firstError = generatedScenes.find((s) => s.error)?.error?.message || "تعذر توليد مشاهد الفيديو حالياً.";
@@ -1067,53 +952,12 @@ function findGradioVideoUrl(node, spaceBase) {
   return "";
 }
 
-// [اختياري للحل الدائم] توليد فيديو MP4 حقيقي عبر fal.ai (لو أضفت FAL_KEY في Cloudflare Secrets)
-async function tryFalAiVideo(videoPrompt, env) {
-  const falKey = String(env?.FAL_KEY || "").trim();
-  if (!falKey) return null;
-  try {
-    const res = await fetch("https://fal.run/fal-ai/ltx-video", {
-      method: "POST",
-      headers: {
-        Authorization: `Key ${falKey}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        prompt: videoPrompt,
-        negative_prompt: SAFE_NEGATIVE_PROMPT
-      }),
-      signal: AbortSignal.timeout(65000)
-    });
-    if (res.ok) {
-      const json = await res.json();
-      const vidUrl = json?.video?.url;
-      if (vidUrl) {
-        const vidRes = await fetch(vidUrl, { signal: AbortSignal.timeout(20000) });
-        if (vidRes.ok) {
-          const buf = await vidRes.arrayBuffer();
-          if (buf && buf.byteLength > 4000 && buf.byteLength <= 15 * 1024 * 1024) {
-            return {
-              b64: arrayBufferToBase64(buf),
-              mime: "video/mp4",
-              promptUsed: videoPrompt,
-              provider: "fal.ai (LTX-Video Pro)"
-            };
-          }
-        }
-      }
-    }
-  } catch {}
-  return null;
-}
-
-async function tryHuggingFaceZeroGpuVideo(englishTopic, wantsHuman, tokens) {
+async function tryHuggingFaceZeroGpuVideo(englishTopic, tokens) {
   if (!tokens || tokens.length === 0) return null;
 
   const MAX_TOTAL_MS = 95000;
   const startedAt = Date.now();
-  const guard = wantsHuman ? "" : ", empty uninhabited scene, strictly no people, no humans, no faces";
-  const videoPrompt = `${englishTopic}${guard}, smooth cinematic camera motion, realistic lighting, ultra detailed, safe for work, clean scene`;
-  const negativePrompt = wantsHuman ? SAFE_NEGATIVE_PROMPT : `${SAFE_NEGATIVE_PROMPT}, ${NO_PEOPLE_NEGATIVE}`;
+  const videoPrompt = `${englishTopic}, safe for work, family friendly, modest clean scene, cinematic smooth camera motion, realistic lighting, high quality, detailed`;
   const randomSeed = Math.floor(Math.random() * 2147483647);
   const startOffset = Math.floor(Math.random() * tokens.length);
 
@@ -1126,7 +970,7 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, wantsHuman, tokens) {
       maxElapsedBeforeStartMs: 999999,
       buildData: (p) => [
         p,
-        negativePrompt,
+        SAFE_NEGATIVE_PROMPT,
         null,
         "",
         512,
@@ -1236,7 +1080,6 @@ async function tryHuggingFaceZeroGpuVideo(englishTopic, wantsHuman, tokens) {
 async function generateAiVideo(topic, customTitle, env, opts = {}) {
   const displayTitle = customTitle || (/[\u0600-\u06FF]/.test(topic) ? topic : "فيديو بالذكاء الاصطناعي");
   const englishTopic = await translateArabicPrompt(topic, env);
-  const wantsHuman = promptRequestsHuman(topic, englishTopic);
 
   if (isUnsafeMediaPrompt(topic) || isUnsafeMediaPrompt(englishTopic)) {
     return {
@@ -1246,23 +1089,8 @@ async function generateAiVideo(topic, customTitle, env, opts = {}) {
   }
 
   if (!opts.forceStoryboard) {
-    const guard = wantsHuman ? "" : ", empty uninhabited scene, strictly no people, no humans, no faces";
-    const falVid = await tryFalAiVideo(`${englishTopic}${guard}, smooth cinematic motion, realistic lighting`, env);
-    if (falVid && falVid.b64) {
-      return {
-        ok: true,
-        type: "real_video",
-        title: displayTitle,
-        promptUsed: falVid.promptUsed || englishTopic,
-        provider: falVid.provider,
-        mimeType: falVid.mime,
-        videoBase64: falVid.b64,
-        videoUrl: `data:${falVid.mime};base64,${falVid.b64}`
-      };
-    }
-
     const hfTokens = getHfTokens(env);
-    const realVid = await tryHuggingFaceZeroGpuVideo(englishTopic, wantsHuman, hfTokens);
+    const realVid = await tryHuggingFaceZeroGpuVideo(englishTopic, hfTokens);
     if (realVid && realVid.b64) {
       return {
         ok: true,
@@ -1277,5 +1105,5 @@ async function generateAiVideo(topic, customTitle, env, opts = {}) {
     }
   }
 
-  return await generateStoryboardVideo(topic, customTitle, env, opts);
+  return await generateStoryboardVideo(topic, customTitle, env);
 }
