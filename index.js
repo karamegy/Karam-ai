@@ -1127,21 +1127,31 @@ async function generateAiVideo(topic, customTitle, env, opts = {}) {
 
 
 // =========================================================================
-// Gemini Studio TTS (أصوات تطبيق ريلز: Charon للرجل و Aoede للبنت + تحويل PCM إلى WAV)
+// Gemini Studio TTS (صوت عربي مصري نقي مثل جميناي: Algieba للرجل و Aoede للبنت + تحويل PCM إلى WAV)
 // =========================================================================
 const KARAM_TTS_ALLOWED_VOICES = [
-  "Charon",
-  "Fenrir",
+  "Algieba",
+  "Achird",
   "Puck",
+  "Iapetus",
   "Orus",
+  "Fenrir",
+  "Charon",
+  "Schedar",
+  "Umbriel",
   "Aoede",
+  "Sulafat",
+  "Despina",
   "Kore",
   "Leda",
-  "Zephyr"
+  "Zephyr",
+  "Achernar"
 ];
 const KARAM_TTS_MODELS = [
   "gemini-2.5-flash-preview-tts",
-  "gemini-3.1-flash-tts-preview"
+  "gemini-3.8-flash-lite-tts",
+  "gemini-3.1-flash-tts-preview",
+  "gemini-3.8-flash-tts"
 ];
 
 function getGeminiKeys(env) {
@@ -1166,7 +1176,7 @@ function resolveStudioVoiceName(requestedVoice, gender) {
   const clean = String(requestedVoice || "").trim();
   const matched = KARAM_TTS_ALLOWED_VOICES.find((v) => v.toLowerCase() === clean.toLowerCase());
   if (matched) return matched;
-  return gender === "female" ? "Aoede" : "Charon";
+  return gender === "female" ? "Aoede" : "Algieba";
 }
 
 function wrapPcmBytesToWavBase64(pcmBytes, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
@@ -1198,6 +1208,57 @@ function wrapPcmBytesToWavBase64(pcmBytes, sampleRate = 24000, numChannels = 1, 
   return arrayBufferToBase64(wav.buffer);
 }
 
+function buildStudioTtsPayload(model, cleanText, normalizedGender, voiceName) {
+  const isV38 = String(model || "").includes("3.8");
+  if (isV38) {
+    const style =
+      normalizedGender === "female"
+        ? "Natural, warm, crystal-clear Egyptian Arabic female conversational voice, studio microphone clarity, zero echo or reverb, friendly like Gemini Live"
+        : "Natural, smooth, crystal-clear Egyptian Arabic male conversational voice, studio microphone clarity, warm and calm with zero echo or reverb, friendly like Gemini Live";
+    return JSON.stringify({
+      contents: [
+        {
+          role: "user",
+          parts: [{ text: cleanText, speechMetadata: { style } }]
+        }
+      ],
+      generationConfig: {
+        responseModalities: ["AUDIO"],
+        speechConfig: {
+          languageCode: "ar-EG",
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName }
+          }
+        }
+      }
+    });
+  }
+
+  const toneHint =
+    normalizedGender === "female"
+      ? "اقرئي النص التالي فقط بلهجة مصرية عربية طبيعية صافية وبصوت أنثوي نقي وهادئ وقريب جداً كمحادثة حقيقية مع صديقة بدون أي صدى أو مقدمات:"
+      : "اقرأ النص التالي فقط بلهجة مصرية عربية طبيعية صافية وبصوت رجالي نقي وناعم وواضح جداً كمحادثة حقيقية قريبة مثل جميناي بدون أي صدى أو تقطيع أو مقدمات:";
+
+  return JSON.stringify({
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: `${toneHint}\n${cleanText}` }]
+      }
+    ],
+    generationConfig: {
+      responseModalities: ["AUDIO"],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName
+          }
+        }
+      }
+    }
+  });
+}
+
 async function handleGeminiStudioTts(rawText, gender = "male", requestedVoice = "", env = null) {
   const cleanText = String(rawText || "").trim().slice(0, 1400);
   if (!cleanText) {
@@ -1217,34 +1278,14 @@ async function handleGeminiStudioTts(rawText, gender = "male", requestedVoice = 
     };
   }
 
-  const toneHint =
-    normalizedGender === "female"
-      ? "اقرئي النص التالي فقط بصوت أنثوي عربي طبيعي ودافئ وواضح بدون أي مقدمات:"
-      : "اقرأ النص التالي فقط بصوت رجالي عربي طبيعي وواضح ومتزن بدون أي مقدمات:";
-
-  const payload = JSON.stringify({
-    contents: [
-      {
-        role: "user",
-        parts: [{ text: `${toneHint}\n${cleanText}` }]
-      }
-    ],
-    generationConfig: {
-      responseModalities: ["AUDIO"],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: {
-            voiceName
-          }
-        }
-      }
-    }
-  });
-
   let lastErr = "تعذر توليد الصوت عبر Gemini TTS.";
 
   for (const model of KARAM_TTS_MODELS) {
-    for (const apiKey of keys) {
+    const payload = buildStudioTtsPayload(model, cleanText, normalizedGender, voiceName);
+    let modelUnsupported = false;
+
+    for (let kIdx = 0; kIdx < keys.length; kIdx++) {
+      const apiKey = keys[kIdx];
       const encModel = encodeURIComponent(model);
       const isVertex = apiKey.startsWith("AQ.");
       const urls = isVertex
@@ -1257,6 +1298,7 @@ async function handleGeminiStudioTts(rawText, gender = "male", requestedVoice = 
             `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${encModel}:generateContent`
           ];
 
+      let allNotFound = true;
       for (const endpoint of urls) {
         try {
           const res = await fetch(endpoint, {
@@ -1272,6 +1314,9 @@ async function handleGeminiStudioTts(rawText, gender = "male", requestedVoice = 
           if (!res.ok) {
             const errTxt = await res.text().catch(() => "");
             lastErr = `HTTP ${res.status}`;
+            if (res.status !== 404 && res.status !== 400) {
+              allNotFound = false;
+            }
             if (res.status === 404 || (res.status === 400 && errTxt.includes("API_KEY_INVALID"))) {
               continue;
             }
@@ -1286,11 +1331,15 @@ async function handleGeminiStudioTts(rawText, gender = "male", requestedVoice = 
 
           let outMime = String(inlineData.mimeType || inlineData.mime_type || "audio/L16;rate=24000");
           let outB64 = String(inlineData.data);
-          if (/audio\/(?:l16|pcm)/i.test(outMime)) {
+          const alreadyWav = outB64.startsWith("UklGR");
+
+          if (!alreadyWav && /audio\/(?:l16|pcm)/i.test(outMime)) {
             const srMatch = outMime.match(/rate=(\d+)/i);
             const sampleRate = srMatch ? parseInt(srMatch[1], 10) : 24000;
             const pcmBytes = base64ToUint8Array(outB64);
             outB64 = wrapPcmBytesToWavBase64(pcmBytes, sampleRate || 24000, 1, 16);
+            outMime = "audio/wav";
+          } else if (alreadyWav) {
             outMime = "audio/wav";
           }
 
@@ -1303,10 +1352,16 @@ async function handleGeminiStudioTts(rawText, gender = "male", requestedVoice = 
             model
           };
         } catch (err) {
+          allNotFound = false;
           lastErr = err?.message || "tts_fetch_error";
         }
       }
+      if (allNotFound && kIdx === 0) {
+        modelUnsupported = true;
+        break;
+      }
     }
+    if (modelUnsupported) continue;
   }
 
   return {
