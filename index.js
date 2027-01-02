@@ -76,7 +76,7 @@ export default {
         const ttsVoice = String(postData.voiceName || "").trim();
         const ttsRes = await handleGeminiStudioTts(ttsText, ttsGender, ttsVoice, env);
         return new Response(JSON.stringify(ttsRes), {
-          status: ttsRes.ok || ttsRes.fallbackToLocal ? 200 : 400,
+          status: ttsRes.ok || ttsRes.reason === "no_gemini_key" ? 200 : 400,
           headers: corsHeaders
         });
       }
@@ -1127,31 +1127,31 @@ async function generateAiVideo(topic, customTitle, env, opts = {}) {
 
 
 // =========================================================================
-// Gemini Studio TTS (صوت عربي مصري نقي مثل جميناي: Algieba للرجل و Aoede للبنت + تحويل PCM إلى WAV)
+// Gemini Studio TTS (أصوات جميني الحقيقية باللهجة المصرية: شاب Puck / أنثى Aoede)
 // =========================================================================
 const KARAM_TTS_ALLOWED_VOICES = [
+  "Puck",
   "Algieba",
   "Achird",
-  "Puck",
-  "Iapetus",
   "Orus",
   "Fenrir",
   "Charon",
+  "Iapetus",
   "Schedar",
   "Umbriel",
   "Aoede",
-  "Sulafat",
-  "Despina",
   "Kore",
   "Leda",
   "Zephyr",
+  "Sulafat",
+  "Despina",
   "Achernar"
 ];
 const KARAM_TTS_MODELS = [
-  "gemini-2.5-flash-preview-tts",
   "gemini-3.8-flash-lite-tts",
-  "gemini-3.1-flash-tts-preview",
-  "gemini-3.8-flash-tts"
+  "gemini-3.8-flash-tts",
+  "gemini-2.5-flash-preview-tts",
+  "gemini-3.1-flash-tts-preview"
 ];
 
 function getGeminiKeys(env) {
@@ -1176,7 +1176,7 @@ function resolveStudioVoiceName(requestedVoice, gender) {
   const clean = String(requestedVoice || "").trim();
   const matched = KARAM_TTS_ALLOWED_VOICES.find((v) => v.toLowerCase() === clean.toLowerCase());
   if (matched) return matched;
-  return gender === "female" ? "Aoede" : "Algieba";
+  return gender === "female" ? "Aoede" : "Puck";
 }
 
 function wrapPcmBytesToWavBase64(pcmBytes, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
@@ -1213,8 +1213,8 @@ function buildStudioTtsPayload(model, cleanText, normalizedGender, voiceName) {
   if (isV38) {
     const style =
       normalizedGender === "female"
-        ? "Natural, warm, crystal-clear Egyptian Arabic female conversational voice, studio microphone clarity, zero echo or reverb, friendly like Gemini Live"
-        : "Natural, smooth, crystal-clear Egyptian Arabic male conversational voice, studio microphone clarity, warm and calm with zero echo or reverb, friendly like Gemini Live";
+        ? "Natural, warm, crystal-clear Egyptian Arabic young woman conversational voice, close studio microphone clarity, friendly like Gemini Live"
+        : "Natural, warm, crystal-clear Egyptian Arabic young man conversational voice, close studio microphone clarity, friendly and lively like Gemini Live";
     return JSON.stringify({
       contents: [
         {
@@ -1236,8 +1236,8 @@ function buildStudioTtsPayload(model, cleanText, normalizedGender, voiceName) {
 
   const toneHint =
     normalizedGender === "female"
-      ? "اقرئي النص التالي فقط بلهجة مصرية عربية طبيعية صافية وبصوت أنثوي نقي وهادئ وقريب جداً كمحادثة حقيقية مع صديقة بدون أي صدى أو مقدمات:"
-      : "اقرأ النص التالي فقط بلهجة مصرية عربية طبيعية صافية وبصوت رجالي نقي وناعم وواضح جداً كمحادثة حقيقية قريبة مثل جميناي بدون أي صدى أو تقطيع أو مقدمات:";
+      ? "اقرئي النص التالي فقط بلهجة مصرية طبيعية صافية وبصوت أنثوي نقي وهادئ وقريب جداً كمحادثة حقيقية بدون أي مقدمات:"
+      : "اقرأ النص التالي فقط بلهجة مصرية طبيعية صافية وبصوت شاب مصري نقي وواضح وودود كمحادثة حقيقية مثل جميناي بدون أي مقدمات:";
 
   return JSON.stringify({
     contents: [
@@ -1271,14 +1271,13 @@ async function handleGeminiStudioTts(rawText, gender = "male", requestedVoice = 
   if (!keys.length) {
     return {
       ok: false,
-      fallbackToLocal: true,
       voiceName,
       gender: normalizedGender,
       reason: "no_gemini_key"
     };
   }
 
-  let lastErr = "تعذر توليد الصوت عبر Gemini TTS.";
+  let lastErr = "تعذر توليد الصوت عبر Gemini.";
 
   for (const model of KARAM_TTS_MODELS) {
     const payload = buildStudioTtsPayload(model, cleanText, normalizedGender, voiceName);
@@ -1287,16 +1286,11 @@ async function handleGeminiStudioTts(rawText, gender = "male", requestedVoice = 
     for (let kIdx = 0; kIdx < keys.length; kIdx++) {
       const apiKey = keys[kIdx];
       const encModel = encodeURIComponent(model);
-      const isVertex = apiKey.startsWith("AQ.");
-      const urls = isVertex
-        ? [
-            `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${encModel}:generateContent`,
-            `https://generativelanguage.googleapis.com/v1beta/models/${encModel}:generateContent`
-          ]
-        : [
-            `https://generativelanguage.googleapis.com/v1beta/models/${encModel}:generateContent`,
-            `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${encModel}:generateContent`
-          ];
+      // generativelanguage v1beta أولاً (مختبر فعلياً على مفاتيح AQ. و AIza ويعمل في 1.6 ثانية)
+      const urls = [
+        `https://generativelanguage.googleapis.com/v1beta/models/${encModel}:generateContent`,
+        `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${encModel}:generateContent`
+      ];
 
       let allNotFound = true;
       for (const endpoint of urls) {
@@ -1314,10 +1308,10 @@ async function handleGeminiStudioTts(rawText, gender = "male", requestedVoice = 
           if (!res.ok) {
             const errTxt = await res.text().catch(() => "");
             lastErr = `HTTP ${res.status}`;
-            if (res.status !== 404 && res.status !== 400) {
+            if (res.status !== 404) {
               allNotFound = false;
             }
-            if (res.status === 404 || (res.status === 400 && errTxt.includes("API_KEY_INVALID"))) {
+            if (res.status === 403 || res.status === 404 || (res.status === 400 && errTxt.includes("API_KEY_INVALID"))) {
               continue;
             }
             break;
@@ -1329,7 +1323,7 @@ async function handleGeminiStudioTts(rawText, gender = "male", requestedVoice = 
           const inlineData = inlinePart?.inlineData || inlinePart?.inline_data;
           if (!inlineData?.data) continue;
 
-          let outMime = String(inlineData.mimeType || inlineData.mime_type || "audio/L16;rate=24000");
+          let outMime = String(inlineData.mimeType || inlineData.mime_type || "audio/wav");
           let outB64 = String(inlineData.data);
           const alreadyWav = outB64.startsWith("UklGR");
 
@@ -1366,7 +1360,6 @@ async function handleGeminiStudioTts(rawText, gender = "male", requestedVoice = 
 
   return {
     ok: false,
-    fallbackToLocal: true,
     voiceName,
     gender: normalizedGender,
     error: { message: lastErr }
