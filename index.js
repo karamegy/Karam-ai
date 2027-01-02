@@ -36,9 +36,10 @@ export default {
           return new Response(
             JSON.stringify({
               status: "ok",
-              service: "Karam AI Media Worker (Cloudflare + HF Router/ZeroGPU + AI Horde + Pollinations)",
+              service: "Karam AI Media & Voice Worker (Cloudflare + Gemini Studio TTS + HF + AI Horde + Pollinations)",
               cfAiBound: Boolean(env && env.AI),
-              hfTokensCount: getHfTokens(env).length
+              hfTokensCount: getHfTokens(env).length,
+              geminiTtsReady: getGeminiKeys(env).length > 0
             }),
             { headers: corsHeaders }
           );
@@ -62,6 +63,22 @@ export default {
             ? "video"
             : "image";
         }
+      } else {
+        return new Response(
+          JSON.stringify({ ok: false, error: { message: "طريقة الطلب غير مدعومة." } }),
+          { status: 405, headers: corsHeaders }
+        );
+      }
+
+      if (action === "tts" || action === "speak" || action === "voice") {
+        const ttsText = String(postData.text || prompt || "").trim();
+        const ttsGender = String(postData.gender || "male").toLowerCase().trim() === "female" ? "female" : "male";
+        const ttsVoice = String(postData.voiceName || "").trim();
+        const ttsRes = await handleGeminiStudioTts(ttsText, ttsGender, ttsVoice, env);
+        return new Response(JSON.stringify(ttsRes), {
+          status: ttsRes.ok || ttsRes.fallbackToLocal ? 200 : 400,
+          headers: corsHeaders
+        });
       }
 
       if (!prompt && action !== "edit" && action !== "edit_image" && action !== "edit_video") {
@@ -1106,4 +1123,197 @@ async function generateAiVideo(topic, customTitle, env, opts = {}) {
   }
 
   return await generateStoryboardVideo(topic, customTitle, env);
+}
+
+
+// =========================================================================
+// Gemini Studio TTS (أصوات تطبيق ريلز: Charon للرجل و Aoede للبنت + تحويل PCM إلى WAV)
+// =========================================================================
+const KARAM_TTS_ALLOWED_VOICES = [
+  "Charon",
+  "Fenrir",
+  "Puck",
+  "Orus",
+  "Aoede",
+  "Kore",
+  "Leda",
+  "Zephyr"
+];
+const KARAM_TTS_MODELS = [
+  "gemini-2.5-flash-preview-tts",
+  "gemini-3.1-flash-tts-preview"
+];
+
+function getGeminiKeys(env) {
+  const found = [];
+  if (env && typeof env === "object") {
+    for (const [k, val] of Object.entries(env)) {
+      if (typeof val !== "string") continue;
+      if (/(gemini|google|vertex)/i.test(k) || val.includes("AIza") || val.includes("AQ.")) {
+        val.split(/[\s,;]+/).forEach((part) => {
+          const clean = part.trim();
+          if (clean.length > 20 && (clean.startsWith("AIza") || clean.startsWith("AQ."))) {
+            found.push(clean);
+          }
+        });
+      }
+    }
+  }
+  return [...new Set(found)];
+}
+
+function resolveStudioVoiceName(requestedVoice, gender) {
+  const clean = String(requestedVoice || "").trim();
+  const matched = KARAM_TTS_ALLOWED_VOICES.find((v) => v.toLowerCase() === clean.toLowerCase());
+  if (matched) return matched;
+  return gender === "female" ? "Aoede" : "Charon";
+}
+
+function wrapPcmBytesToWavBase64(pcmBytes, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
+  const dataSize = pcmBytes.byteLength;
+  const wav = new Uint8Array(44 + dataSize);
+  const view = new DataView(wav.buffer);
+
+  const writeAscii = (offset, str) => {
+    for (let i = 0; i < str.length; i++) {
+      wav[offset + i] = str.charCodeAt(i);
+    }
+  };
+
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * numChannels * (bitsPerSample / 8), true);
+  view.setUint16(32, numChannels * (bitsPerSample / 8), true);
+  view.setUint16(34, bitsPerSample, true);
+  writeAscii(36, "data");
+  view.setUint32(40, dataSize, true);
+  wav.set(pcmBytes, 44);
+
+  return arrayBufferToBase64(wav.buffer);
+}
+
+async function handleGeminiStudioTts(rawText, gender = "male", requestedVoice = "", env = null) {
+  const cleanText = String(rawText || "").trim().slice(0, 1400);
+  if (!cleanText) {
+    return { ok: false, error: { message: "يرجى إرسال نص لتحويله إلى صوت." } };
+  }
+
+  const normalizedGender = gender === "female" ? "female" : "male";
+  const voiceName = resolveStudioVoiceName(requestedVoice, normalizedGender);
+  const keys = getGeminiKeys(env);
+  if (!keys.length) {
+    return {
+      ok: false,
+      fallbackToLocal: true,
+      voiceName,
+      gender: normalizedGender,
+      reason: "no_gemini_key"
+    };
+  }
+
+  const toneHint =
+    normalizedGender === "female"
+      ? "اقرئي النص التالي فقط بصوت أنثوي عربي طبيعي ودافئ وواضح بدون أي مقدمات:"
+      : "اقرأ النص التالي فقط بصوت رجالي عربي طبيعي وواضح ومتزن بدون أي مقدمات:";
+
+  const payload = JSON.stringify({
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: `${toneHint}\n${cleanText}` }]
+      }
+    ],
+    generationConfig: {
+      responseModalities: ["AUDIO"],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName
+          }
+        }
+      }
+    }
+  });
+
+  let lastErr = "تعذر توليد الصوت عبر Gemini TTS.";
+
+  for (const model of KARAM_TTS_MODELS) {
+    for (const apiKey of keys) {
+      const encModel = encodeURIComponent(model);
+      const isVertex = apiKey.startsWith("AQ.");
+      const urls = isVertex
+        ? [
+            `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${encModel}:generateContent`,
+            `https://generativelanguage.googleapis.com/v1beta/models/${encModel}:generateContent`
+          ]
+        : [
+            `https://generativelanguage.googleapis.com/v1beta/models/${encModel}:generateContent`,
+            `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${encModel}:generateContent`
+          ];
+
+      for (const endpoint of urls) {
+        try {
+          const res = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": apiKey
+            },
+            body: payload,
+            signal: AbortSignal.timeout(14000)
+          });
+
+          if (!res.ok) {
+            const errTxt = await res.text().catch(() => "");
+            lastErr = `HTTP ${res.status}`;
+            if (res.status === 404 || (res.status === 400 && errTxt.includes("API_KEY_INVALID"))) {
+              continue;
+            }
+            break;
+          }
+
+          const parsed = await res.json();
+          const parts = parsed?.candidates?.[0]?.content?.parts || [];
+          const inlinePart = parts.find((p) => p?.inlineData?.data || p?.inline_data?.data);
+          const inlineData = inlinePart?.inlineData || inlinePart?.inline_data;
+          if (!inlineData?.data) continue;
+
+          let outMime = String(inlineData.mimeType || inlineData.mime_type || "audio/L16;rate=24000");
+          let outB64 = String(inlineData.data);
+          if (/audio\/(?:l16|pcm)/i.test(outMime)) {
+            const srMatch = outMime.match(/rate=(\d+)/i);
+            const sampleRate = srMatch ? parseInt(srMatch[1], 10) : 24000;
+            const pcmBytes = base64ToUint8Array(outB64);
+            outB64 = wrapPcmBytesToWavBase64(pcmBytes, sampleRate || 24000, 1, 16);
+            outMime = "audio/wav";
+          }
+
+          return {
+            ok: true,
+            audioBase64: outB64,
+            mimeType: outMime,
+            voiceName,
+            gender: normalizedGender,
+            model
+          };
+        } catch (err) {
+          lastErr = err?.message || "tts_fetch_error";
+        }
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    fallbackToLocal: true,
+    voiceName,
+    gender: normalizedGender,
+    error: { message: lastErr }
+  };
 }
